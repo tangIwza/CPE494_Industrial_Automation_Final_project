@@ -1,0 +1,17 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html { font-family: 'Segoe UI', 'Leelawadee UI', Tahoma, sans-serif; }
+  body { margin: 0; }
+  :focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
+  button, a, input { touch-action: manipulation; }
+  button:disabled { cursor: not-allowed; }
+  [hidden] { display: none !important; }
+}
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 8px; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0s !important; animation-duration: 0s !important; }
+}

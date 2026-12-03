@@ -1,0 +1,34 @@
+export type Pose = [number, number, number, number];
+
+export interface StationConfig {
+  points: Record<string, Pose | null>;
+  conveyor_do: number;
+  firebase_enabled: boolean;
+}
+
+export interface StationOrder {
+  order_id: string;
+  source: string;
+  slots: number[];
+  status: string;
+  item_index: number;
+  step: string;
+  point: string | null;
+  error: string | null;
+}
+
+export interface StationState {
+  robot?: { ip: string; dashboard_port: number; motion_port: number; connected: boolean };
+  mode: 'hardware' | 'simulation';
+  phase: 'starting' | 'idle' | 'working' | 'stopping' | 'stopped' | 'fault';
+  running: boolean;
+  error: string | null;
+  active: StationOrder | null;
+  queue: StationOrder[];
+  history: StationOrder[];
+  next_points: Record<string, string>;
+  outputs: Record<string, boolean | null>;
+  config: StationConfig;
+  firebase: { url: string; status: string; last_seen: string | null };
+  events: { time: string; message: string }[];
+}
