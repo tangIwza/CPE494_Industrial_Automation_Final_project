@@ -76,7 +76,9 @@ export default function App() {
         {state && <>
           <div hidden={page.id === 'setup'}><Operations state={state} online={online} page={page.id === 'logs' ? 'logs' : 'control'}
             onCommand={action => mutate(action, {})} onSubmitOrder={(slots, orderId) => mutate('orders', { order_id: orderId, slots })} /></div>
-          <div hidden={page.id !== 'setup'}><Setup state={state} online={online} onSave={(config: StationConfig) => mutate('config', config, 'PUT')} /></div>
+          <div hidden={page.id !== 'setup'}><Setup state={state} online={online}
+            onMove={point => mutate('move', { point })} onStop={() => mutate('stop', {})}
+            onSave={(config: StationConfig) => mutate('config', config, 'PUT')} /></div>
         </>}
       </main>
     </div>

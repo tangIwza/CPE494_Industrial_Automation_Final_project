@@ -20,7 +20,9 @@ export interface StationOrder {
 export interface StationState {
   robot?: { ip: string; dashboard_port: number; motion_port: number; connected: boolean };
   mode: 'hardware' | 'simulation';
-  phase: 'starting' | 'idle' | 'working' | 'stopping' | 'stopped' | 'fault';
+  phase: 'starting' | 'idle' | 'working' | 'manual' | 'stopping' | 'stopped' | 'fault';
+  manual_point: string | null;
+  manual_result: { point: string; status: 'completed' | 'stopped' | 'failed' } | null;
   running: boolean;
   error: string | null;
   active: StationOrder | null;

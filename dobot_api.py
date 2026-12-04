@@ -61,12 +61,17 @@ class DobotConnection:
 
 
 class DobotMotion(DobotConnection):
-    def queue_move(self, kind, pose):
+    def queue_move(self, kind, pose, speed_percent=None):
         if kind not in ("MovJ", "MovL"):
             raise ValueError("Motion must be MovJ or MovL")
         if len(pose) != 4 or any(type(v) not in (int, float) or not math.isfinite(v) for v in pose):
             raise ValueError("A pose must contain four finite numbers (X, Y, Z, R)")
         arguments = [f"{v:.6f}" for v in pose]
+        if speed_percent is not None:
+            if type(speed_percent) is not int or not 1 <= speed_percent <= 100:
+                raise ValueError("Move speed must be 1–100")
+            parameter = "SpeedJ" if kind == "MovJ" else "SpeedL"
+            arguments.append(f"{parameter}={speed_percent}")
         self.command(f"{kind}({','.join(arguments)})")
 
     def sync(self):
@@ -76,13 +81,14 @@ class DobotMotion(DobotConnection):
 class HardwareRobot:
     """A single explicitly armed session. Create another instance after a stop."""
 
-    def __init__(self, ip, conveyor_do, speed_percent=100):
+    def __init__(self, ip, conveyor_do, speed_percent=100, *, motion_only=False):
         if type(conveyor_do) is not int or not 1 <= conveyor_do <= 24 or conveyor_do in (9, 10):
             raise ValueError("Conveyor DO must be 1–24 and distinct from DO9 and DO10")
         if type(speed_percent) is not int or not 1 <= speed_percent <= 100:
             raise ValueError("Speed factor must be 1–100")
         self.ip = ip
-        self.outputs = (conveyor_do, 9, 10)
+        # A manual waypoint move owns only the axes, including during Stop/close.
+        self.outputs = () if motion_only else (conveyor_do, 9, 10)
         self.speed_percent = speed_percent
         self._gate = threading.Lock()
         self._move_lock = threading.Lock()
@@ -129,13 +135,13 @@ class HardwareRobot:
                 raise RobotError(f"{exc}. Shutdown: {cleanup}") from exc
             raise RobotError(str(exc)) from exc
 
-    def move(self, kind, pose):
+    def move(self, kind, pose, speed_percent=None):
         try:
             with self._move_lock:
                 with self._gate:
                     self._check_ready()
                     motion = self._motion
-                    motion.queue_move(kind, pose)
+                    motion.queue_move(kind, pose, speed_percent)
                 # Sync can block for the whole move. The Stop path uses 29999
                 # independently and can interrupt this socket's pending receive.
                 motion.sync()
@@ -194,7 +200,7 @@ class HardwareRobot:
         return errors
 
     def halt(self):
-        """Latch Stop, clear queued motion, and switch all three outputs off."""
+        """Latch Stop, clear queued motion, and switch this session's outputs off."""
         self._stopped.set()
         with self._gate:
             errors = self._stop_locked()

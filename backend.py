@@ -53,20 +53,31 @@ MAX_RESPONSE_BYTES = 1024 * 1024
 
 SLOT_POINTS = {1: ("P1", "P2"), 2: ("P3", "P4"), 3: ("P5", "P6"),
                4: ("P7",), 5: ("P8",), 6: ("P9",)}
-POINTS = tuple(f"P{i}" for i in range(1, 15))
-USED_POINTS = tuple(p for p in POINTS if p != "P13")
+TAUGHT_POINTS = tuple(f"P{i}" for i in range(1, 17))
+POINTS = (*TAUGHT_POINTS, "P17")
 # The teaching screen skips P4. Its P5–P10 are pickup points P4–P9 here.
-PICKUP_XY = {
-    "P1": (241.27, 252.20), "P2": (201.27, 252.20), "P3": (161.27, 252.20),
-    "P4": (201.27, 292.20), "P5": (241.27, 292.20), "P6": (241.27, 332.20),
-    "P7": (201.27, 332.20), "P8": (161.27, 332.20), "P9": (241.27, 372.20),
+PICKUP_POSES = {
+    "P1": (241.27, 252.20, -62, -33),
+    "P2": (201.27, 252.20, -62, -33),
+    "P3": (161.27, 252.20, -62, -33),
+    "P4": (201.27, 292.20, -62, -33),
+    "P5": (241.27, 292.20, -62, -33),
+    "P6": (241.27, 332.20, -62, -119),
+    "P7": (201.27, 332.20, -62, -119),
+    "P8": (161.27, 332.20, -62, -119),
+    "P9": (241.27, 372.20, -62, -119),
 }
-# Teaching rows P11, P12, P13 and P14 map to these program waypoints.
+# P13 uses the original P14 transfer pose. P14 is the waypoint for dropping gems.
 TRANSFER_POSES = {
-    "P10": (352.58, 69.997, 112.94, -221.0),
-    "P11": (238.95, 72.691, 38.935, -216.2),
-    "P12": (380.11, 63.045, 17.760, -243.4),
-    "P14": (250.20, 140.88, 182.32, -205.1),
+    "P10": (352.58, 69.997, 112.94, 64),
+    "P11": (220, 72, -6, -119),
+    "P12": (297, 72, -6, -119),
+    "P13": (250.20, 140.88, 182.32, 64),
+    "P14": (344.64, 184.38, 112.94, -36),
+}
+BOW_POSES = {
+    "P15": (164, 371, -80, -202),
+    "P16": (351, 72, 74, -283),
 }
 
 
@@ -85,8 +96,9 @@ class SimulationRobot:
     def open(self):
         pass
 
-    def move(self, kind, pose):
-        if self.cancel.wait(0.20):
+    def move(self, kind, pose, speed_percent=None):
+        duration = 0.20 if speed_percent is None else 0.20 * 100 / speed_percent
+        if self.cancel.wait(duration):
             raise Interrupted("Stopped during simulated travel")
 
     def output(self, channel, on):
@@ -101,9 +113,11 @@ class SimulationRobot:
 
 
 class Run:
-    def __init__(self, robot, config):
+    def __init__(self, robot, config, manual_point=None):
         self.robot = robot
         self.config = config
+        self.manual_point = manual_point
+        self.connected = False
         self.stop = Event()
         self.worker = None
 
@@ -119,9 +133,11 @@ class Station:
         self.robot_ip = robot_ip
         self.cv = Condition()
         self.run = None
+        self.closing = False
         self.phase = "stopped"
         self.error = None
         self.active = None
+        self.manual_result = None
         self.events = deque(maxlen=200)
         self.config = self.store.config()
         self.outputs = self._output_state(None if hardware else False)
@@ -138,17 +154,19 @@ class Station:
             return {"mode": self.mode, "phase": self.phase, "running": self.phase in ("idle", "working"),
                     "robot": {"ip": self.robot_ip, "dashboard_port": DASHBOARD_PORT,
                              "motion_port": MOTION_PORT,
-                             "connected": self.mode == "hardware" and self.phase in ("idle", "working")},
+                             "connected": self.mode == "hardware" and bool(self.run and self.run.connected)},
+                    "manual_point": self.run.manual_point if self.run else None,
+                    "manual_result": self.manual_result.copy() if self.manual_result else None,
                     "error": self.error, "active": self.active.copy() if self.active else None,
                     "queue": self.store.orders(True), "history": self.store.orders(False),
                     "next_points": self.store.next_points(), "config": deepcopy(self.config),
                     "outputs": self.outputs.copy(), "firebase": self.firebase.copy(), "events": list(self.events)}
 
     def configure(self, data):
-        config = validate_config(data)
         with self.cv:
             if self.run:
                 raise StateConflict("หยุดระบบก่อนแก้ไขการตั้งค่า")
+            config = validate_config(data, self.config["points"])
             self.store.save_config(config)
             self.config = config
             self.outputs = self._output_state(None if self.mode == "hardware" else False)
@@ -170,23 +188,44 @@ class Station:
         return True
 
     def start(self):
+        self._start_run()
+
+    def move_to_point(self, point):
+        if not isinstance(point, str) or point not in POINTS:
+            raise ValueError("เลือกจุด P1 ถึง P17")
+        self._start_run(point)
+
+    def _start_run(self, manual_point=None):
         with self.cv:
-            if self.run:
+            if self.closing or self.run:
                 raise StateConflict("ระบบกำลังทำงานหรือกำลังหยุด")
+            if manual_point and self.config["points"].get(manual_point) is None:
+                raise StateConflict(f"{manual_point} ยังไม่มีพิกัดที่บันทึก")
             if self.mode == "hardware":
-                missing = [name for name in USED_POINTS if self.config["points"][name] is None]
-                if missing:
-                    raise StateConflict("กรอกพิกัดก่อนเริ่มใช้แขนกลจริง: " + ", ".join(missing))
-                robot = HardwareRobot(self.robot_ip, self.config["conveyor_do"])
+                if not manual_point:
+                    missing = [name for name in POINTS if self.config["points"].get(name) is None]
+                    if missing:
+                        raise StateConflict("กรอกพิกัดก่อนเริ่มใช้แขนกลจริง: " + ", ".join(missing))
+                robot = HardwareRobot(self.robot_ip, self.config["conveyor_do"], motion_only=bool(manual_point))
             else:
                 robot = SimulationRobot()
-            run = Run(robot, self.config)
+            run = Run(robot, self.config, manual_point)
             self.run = run
-            self.phase = "starting"
+            self.phase = "manual" if manual_point else "starting"
             self.error = None
-            self._log("เริ่มระบบ · " + self.mode)
-            run.worker = Thread(target=self._worker, args=(run,), name="order-worker")
-            run.worker.start()
+            if manual_point:
+                self.manual_result = None
+                self._log(f"เคลื่อนไปจุดที่บันทึก · {manual_point}")
+            else:
+                self._log("เริ่มระบบ · " + self.mode)
+            run.worker = Thread(target=self._worker, args=(run,), name="station-worker")
+            try:
+                run.worker.start()
+            except RuntimeError as exc:
+                self.run = None
+                self.phase = "fault"
+                self.error = str(exc)
+                raise
 
     def stop(self):
         with self.cv:
@@ -225,31 +264,18 @@ class Station:
             run.robot.open()
             with self.cv:
                 run.wait()
+                run.connected = True
                 if self.mode == "hardware":
                     self._log(f"MG400 connected · {self.robot_ip} · TCP {DASHBOARD_PORT} / {MOTION_PORT}")
-                self.phase = "idle"
-                self.outputs = self._output_state(False)
-                if run.config["firebase_enabled"]:
-                    if LATEST_URL:
-                        self.firebase["status"] = "กำลังเชื่อมต่อ"
-                        Thread(target=self._poll, args=(run,), name="firebase-poll", daemon=True).start()
-                    else:
-                        self.firebase["status"] = "ยังไม่ได้ตั้งค่า FIREBASE_RTDB_URL หรือ data/firebase_url.txt"
-                else:
-                    self.firebase["status"] = "ปิดการรับ"
-            while True:
-                with self.cv:
-                    run.wait()
-                    self.active = self.store.claim()
-                    if self.active is None:
-                        self.cv.wait()
-                        continue
-                    self.phase = "working"
-                self._cycle(run, self.active)
-                with self.cv:
-                    run.wait()
-                    self._finish("completed")
-                    self.phase = "idle"
+            if run.manual_point:
+                point = run.manual_point
+                # A direct manual move may approach P12 from any previously visited point.
+                speed = 30 if point == "P12" else None
+                run.robot.move("MovJ", run.config["points"][point], speed_percent=speed)
+                run.wait()
+                terminal = "completed"
+            else:
+                self._run_orders(run)
         except Interrupted:
             pass
         except Exception as exc:
@@ -264,14 +290,48 @@ class Station:
             except Exception as exc:
                 fault = f"{fault + ' · ' if fault else ''}Shutdown: {exc}"
             with self.cv:
-                self.outputs = self._output_state(None if fault and self.mode == "hardware" else False)
-                self._finish(terminal, fault or "หยุดกลางออเดอร์ ตรวจสอบชิ้นงานและจุดหยิบถัดไป")
+                if run.manual_point:
+                    status = "stopped" if terminal == "interrupted" else terminal
+                    if fault:
+                        status = "failed"
+                    self.manual_result = {"point": run.manual_point, "status": status}
+                    message = {"completed": "ถึงจุดที่บันทึก", "stopped": "หยุดการเคลื่อนที่", "failed": fault}
+                    self._log(f"{run.manual_point} · {message[status]}")
+                else:
+                    self.outputs = self._output_state(None if fault and self.mode == "hardware" else False)
+                    self._finish(terminal, fault or "หยุดกลางออเดอร์ ตรวจสอบชิ้นงานและจุดหยิบถัดไป")
+                    self._log(fault or "หยุดระบบแล้ว")
                 self.error = fault
                 self.phase = "fault" if fault else "stopped"
                 self.firebase["status"] = "พักการอ่าน"
                 self.run = None
-                self._log(fault or "หยุดระบบแล้ว")
                 self.cv.notify_all()
+
+    def _run_orders(self, run):
+        with self.cv:
+            run.wait()
+            self.phase = "idle"
+            self.outputs = self._output_state(False)
+            if not run.config["firebase_enabled"]:
+                self.firebase["status"] = "ปิดการรับ"
+            elif LATEST_URL:
+                self.firebase["status"] = "กำลังเชื่อมต่อ"
+                Thread(target=self._poll, args=(run,), name="firebase-poll", daemon=True).start()
+            else:
+                self.firebase["status"] = "ยังไม่ได้ตั้งค่า FIREBASE_RTDB_URL หรือ data/firebase_url.txt"
+        while True:
+            with self.cv:
+                run.wait()
+                self.active = self.store.claim()
+                if self.active is None:
+                    self.cv.wait()
+                    continue
+                self.phase = "working"
+            self._cycle(run, self.active)
+            with self.cv:
+                run.wait()
+                self._finish("completed")
+                self.phase = "idle"
 
     def _finish(self, status, error=None):
         if self.active:
@@ -288,15 +348,17 @@ class Station:
             self.active.update(item_index=index, step=label, point=point)
             self._log(f"{oid} · {label}")
 
-    def _move(self, run, index, point, kind="MovJ", dz=0):
+    def _move(self, run, index, point, kind="MovJ", dz=0, speed_percent=None):
         pose = run.config["points"][point]
         # Untaught simulation points are symbolic and never enter the hardware driver.
         if pose is not None:
             x, y, z, r = pose
             pose = (x, y, z + dz, r)
         suffix = f" Z{dz:+} mm" if dz else ""
+        if speed_percent is not None:
+            suffix += f" · {speed_percent}%"
         self._step(run, index, f"{kind} {point}{suffix}", point)
-        run.robot.move(kind, pose)
+        run.robot.move(kind, pose, speed_percent=speed_percent)
 
     def _pulse(self, run, index, point, channel, seconds):
         self._step(run, index, f"DO{channel} ON · {seconds:g} s", point)
@@ -326,8 +388,16 @@ class Station:
             self._pulse(run, index, "P10", 10, 0.5)
             self._move(run, index, "P14")
         last = len(order["slots"])
+        self._move(run, last, "P13")
+        self._move(run, last, "P15")
+        self._pulse(run, last, "P15", 9, 0.5)
+        self._move(run, last, "P13")
+        self._move(run, last, "P17")
+        self._move(run, last, "P16")
+        self._pulse(run, last, "P16", 10, 0.5)
+        self._move(run, last, "P13")
         self._move(run, last, "P11")
-        self._move(run, last, "P12")
+        self._move(run, last, "P12", speed_percent=30)
         self._step(run, last, "Wait 1 s · P12", "P12")
         run.wait(1)
         self._move(run, last, "P11")
@@ -335,6 +405,7 @@ class Station:
 
     def close(self):
         with self.cv:
+            self.closing = True
             run = self.run
         try:
             self.stop()
@@ -394,25 +465,34 @@ def fetch_latest(timeout=5.0):
     return validate_order(payload)
 
 
+def bow_transfer_pose(points):
+    p11, p16 = points["P11"], points["P16"]
+    if p11 is None or p16 is None:
+        return None
+    return [*p11[:3], p16[3]]
+
+
 def initial_config():
-    points = dict.fromkeys(POINTS)
-    for name, (x, y) in PICKUP_XY.items():
-        points[name] = [x, y, -62.0, -219.3]
-    points.update({name: list(pose) for name, pose in TRANSFER_POSES.items()})
+    points = {name: list(pose) for name, pose in (PICKUP_POSES | TRANSFER_POSES | BOW_POSES).items()}
+    points["P17"] = bow_transfer_pose(points)
     return {"points": points, "conveyor_do": 2, "firebase_enabled": bool(LATEST_URL)}
 
 
-def validate_config(data):
+def validate_config(data, saved_points):
     points = data.get("points")
-    if not isinstance(points, dict) or not set(USED_POINTS) <= points.keys() <= set(POINTS):
-        raise ValueError("Provide P1 through P12 and P14 (or null for an untaught point)")
-    points = {name: points.get(name) for name in POINTS}
+    # A dashboard tab opened before the bow stations were added still submits P1–P14.
+    if isinstance(points, dict) and points.keys() == set(POINTS[:14]):
+        points = {**saved_points, **points}
+    if not isinstance(points, dict) or points.keys() not in (set(TAUGHT_POINTS), set(POINTS)):
+        raise ValueError("Provide P1 through P16 (or null for an untaught point)")
+    points = {name: points[name] for name in TAUGHT_POINTS}
     for name, pose in points.items():
         if pose is None:
             continue
         if (not isinstance(pose, list) or len(pose) != 4 or
                 any(type(n) not in (float, int) or not math.isfinite(n) for n in pose)):
             raise ValueError(f"{name} needs four finite numbers: X, Y, Z, R")
+    points["P17"] = bow_transfer_pose(points)
     channel = data.get("conveyor_do")
     if type(channel) is not int or not 1 <= channel <= 24 or channel in (9, 10):
         raise ValueError("Conveyor DO must be 1–24 and distinct from DO9 and DO10")
@@ -442,12 +522,40 @@ class Store:
             config = self.config()
             old_version = self.db.execute("PRAGMA user_version").fetchone()[0]
             if old_version < 2:
-                new_points = USED_POINTS if old_version == 0 else TRANSFER_POSES
+                new_points = POINTS[:14] if old_version == 0 else TRANSFER_POSES
                 for name in new_points:
                     if config["points"].get(name) is None:
                         config["points"][name] = defaults["points"][name]
+            if old_version < 3:
+                # Upgrade factory poses only. Keep points the operator taught or cleared.
+                previous_poses = {"P11": [238.95, 72.691, 38.935, -216.2],
+                                  "P12": [380.11, 63.045, 17.760, -243.4]}
+                for name, previous in previous_poses.items():
+                    if config["points"].get(name) == previous:
+                        config["points"][name] = defaults["points"][name]
+            if old_version < 4:
+                previous_r = dict.fromkeys(PICKUP_POSES, -219.3)
+                previous_r.update(P10=-221.0, P11=-216.2, P12=-243.4, P14=-205.1)
+                for name, rotation in previous_r.items():
+                    pose = config["points"].get(name)
+                    if pose is not None and pose[3] == rotation:
+                        # Version 4 used +64 at P14, before it became the new P13.
+                        pose[3] = 64 if name == "P14" else defaults["points"][name][3]
+            if old_version < 5:
+                points = config["points"]
+                original_p14 = [250.20, 140.88, 182.32, 64]
+                if points.get("P13") is None:
+                    points["P13"] = list(original_p14)
+                if points.get("P14") == original_p14:
+                    points["P14"] = defaults["points"]["P14"]
+            if old_version < 6:
+                for name in BOW_POSES:
+                    if config["points"].get(name) is None:
+                        config["points"][name] = defaults["points"][name]
+            if old_version < 7:
+                config["points"]["P17"] = bow_transfer_pose(config["points"])
                 self.db.execute("UPDATE settings SET config=? WHERE id=1", (json.dumps(config),))
-                self.db.execute("PRAGMA user_version=2")
+                self.db.execute("PRAGMA user_version=7")
             self.db.executemany("INSERT OR IGNORE INTO cursors VALUES(?, 0)", ((s,) for s in SLOT_POINTS))
             self.db.execute("""UPDATE orders SET status='interrupted',
                 error='Process ended during cycle. Check the last step and physical stock.'
@@ -590,6 +698,13 @@ def create_app(station, port, dist=DIST):
     def start():
         station.start()
         return {"ok": True}
+
+    @app.post("/api/move", status_code=202)
+    def move(data: dict = Depends(json_object)):
+        if set(data) != {"point"}:
+            raise ValueError("ส่งชื่อจุดที่บันทึกไว้ในช่อง point")
+        station.move_to_point(data["point"])
+        return {"point": data["point"]}
 
     @app.post("/api/stop", dependencies=[Depends(json_object)])
     def stop():

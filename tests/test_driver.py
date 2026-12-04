@@ -113,6 +113,30 @@ class DriverTests(unittest.TestCase):
         self.assertNotIn((29999, "DOExecute(9,1)"), self.commands)
         self.assertNotIn((29999, "DOExecute(2,1)"), self.commands)
 
+    def test_joint_speed_applies_only_to_the_requested_move(self):
+        self.robot.open()
+        self.commands.clear()
+        self.robot.move("MovJ", [297, 72, -6, -119], speed_percent=30)
+        self.robot.move("MovJ", [220, 72, -6, -119])
+        self.assertEqual(self.commands, [
+            (30003, "MovJ(297.000000,72.000000,-6.000000,-119.000000,SpeedJ=30)"),
+            (30003, "Sync()"),
+            (30003, "MovJ(220.000000,72.000000,-6.000000,-119.000000)"),
+            (30003, "Sync()"),
+        ])
+
+    def test_motion_only_session_moves_to_pose_without_touching_outputs(self):
+        manual = HardwareRobot("controller.invalid", 2, motion_only=True)
+        try:
+            manual.open()
+            manual.move("MovJ", [297, 72, -6, -119], speed_percent=30)
+        finally:
+            manual.close()
+        self.assertIn((30003, "MovJ(297.000000,72.000000,-6.000000,-119.000000,SpeedJ=30)"), self.commands)
+        self.assertIn((30003, "Sync()"), self.commands)
+        self.assertIn((29999, "DisableRobot()"), self.commands)
+        self.assertFalse(any(command.startswith("DO") for _, command in self.commands))
+
     def test_halt_before_open_never_connects(self):
         self.robot.halt()
         with self.assertRaisesRegex(RobotError, "stopped"):

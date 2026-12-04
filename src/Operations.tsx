@@ -26,7 +26,7 @@ const slots = [
 
 const phaseText: Record<string, string> = {
   stopped: 'หยุดอยู่', starting: 'กำลังเริ่มระบบ', idle: 'รอออเดอร์', working: 'กำลังหยิบชิ้นงาน',
-  stopping: 'กำลังหยุด', fault: 'ระบบขัดข้อง',
+  manual: 'กำลังเคลื่อนไปตามจุดที่เลือก', stopping: 'กำลังหยุด', fault: 'ระบบขัดข้อง',
 };
 const statusText: Record<string, string> = {
   queued: 'อยู่ในคิว', working: 'กำลังทำงาน', completed: 'เสร็จแล้ว', interrupted: 'หยุดกลางคัน', failed: 'ล้มเหลว',
@@ -46,7 +46,7 @@ function badgeColor(status: string) {
   if (['completed', 'idle', 'working'].includes(status)) return 'bg-emerald-50 text-emerald-800 ring-emerald-600/20';
   if (['failed', 'fault'].includes(status)) return 'bg-red-50 text-red-800 ring-red-600/20';
   if (['starting', 'stopping', 'interrupted'].includes(status)) return 'bg-amber-50 text-amber-800 ring-amber-600/20';
-  if (status === 'queued') return 'bg-blue-50 text-blue-800 ring-blue-600/20';
+  if (['queued', 'manual'].includes(status)) return 'bg-blue-50 text-blue-800 ring-blue-600/20';
   return 'bg-slate-100 text-slate-600 ring-slate-500/20';
 }
 
