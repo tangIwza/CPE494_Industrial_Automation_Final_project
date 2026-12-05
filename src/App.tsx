@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, ArrowUpRight, ClipboardList, Cpu, Gem, LayoutDashboard, Menu, PanelLeftClose, PanelLeftOpen, Radio, Server, X } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, ClipboardList, Cpu, Gamepad2, Gem, LayoutDashboard, Menu, PanelLeftClose, PanelLeftOpen, Radio, Server, X } from 'lucide-react';
 import Operations from './Operations';
+import Maintenance from './Maintenance';
 import Setup from './Setup';
 import { useStation } from './useStation';
 import type { StationConfig } from './types';
@@ -10,7 +11,13 @@ const pages = [
   { id: 'logs', label: 'คิวและประวัติ', title: 'คิวและประวัติออเดอร์', icon: ClipboardList },
   { id: 'setup', label: 'ตั้งค่าสถานี', title: 'พิกัดและการตั้งค่าสถานี', icon: Cpu },
 ] as const;
+const maintenancePage = { id: 'maintenance', title: 'Maintenance · Meta Quest 3' } as const;
+const controlViews = [
+  { id: 'control', label: 'งานออเดอร์', icon: LayoutDashboard },
+  { id: 'maintenance', label: 'Maintenance · Quest 3', icon: Gamepad2 },
+] as const;
 function currentPage() {
+  if (window.location.hash === '#maintenance') return maintenancePage;
   return pages.find(page => '#' + page.id === window.location.hash) ?? pages[0];
 }
 
@@ -22,6 +29,8 @@ export default function App() {
   const main = useRef<HTMLElement>(null);
   const menu = useRef<HTMLButtonElement>(null);
   const hardware = state?.mode === 'hardware';
+  const maintenance = page.id === 'maintenance';
+  const section = maintenance ? 'control' : page.id;
   const peerPort = hardware ? '8013' : '8014';
   const knownPort = (hardware && ['8014', '5173'].includes(location.port)) ||
     (state?.mode === 'simulation' && ['8013', '5174'].includes(location.port));
@@ -53,8 +62,8 @@ export default function App() {
         {collapsed ? <PanelLeftOpen size={17} /> : <><PanelLeftClose size={17} /> ย่อเมนู</>}
       </button>
       <nav className="flex-1 space-y-1 p-2 pt-3">{pages.map(({ id, label, icon: Icon }) =>
-        <a key={id} href={'#' + id} title={label} aria-label={label} aria-current={page.id === id ? 'page' : undefined} onClick={() => setDrawer(false)}
-           className={`flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium ${page.id === id ? 'bg-blue-900 text-white shadow-sm' : 'text-gray-600 hover:bg-gray-100'}`}>
+        <a key={id} href={'#' + id} title={label} aria-label={label} aria-current={section === id ? 'location' : undefined} onClick={() => setDrawer(false)}
+           className={`flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium ${section === id ? 'bg-blue-900 text-white shadow-sm' : 'text-gray-600 hover:bg-gray-100'}`}>
           <Icon size={17} className="shrink-0" /><span className={collapsed ? 'lg:hidden' : ''}>{label}</span>
         </a>)}</nav>
       <div className={`m-3 space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs ${collapsed ? 'lg:hidden' : ''}`}>
@@ -66,20 +75,27 @@ export default function App() {
     <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
       <header className="flex min-h-[64px] shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-gray-200 bg-white px-4 py-3 sm:px-6">
         <div className="flex min-w-0 items-center gap-2"><button ref={menu} aria-label="เปิดเมนู" aria-expanded={drawer} aria-controls="site-navigation" className="rounded p-1 text-slate-600 lg:hidden" onClick={() => setDrawer(true)}><Menu size={19} /></button><h1 className="text-base font-bold tracking-tight sm:text-xl">{page.title}</h1></div>
-        {state && <span id="station-mode" className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold ring-1 ring-inset ${hardware ? 'bg-amber-50 text-amber-800 ring-amber-300' : 'bg-blue-50 text-blue-800 ring-blue-200'}`}><Radio size={14} />{hardware ? 'แขนกลจริง' : 'เครื่องจำลอง'}</span>}
+        {state && <span id="station-mode" className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold ring-1 ring-inset ${hardware ? 'bg-amber-50 text-amber-800 ring-amber-300' : 'bg-blue-50 text-blue-800 ring-blue-200'}`}><Radio size={14} />{hardware ? 'สถานีแขนกลจริง' : 'สถานีจำลอง'}</span>}
       </header>
       <main ref={main} className="min-w-0 flex-1 space-y-4 overflow-y-auto px-3 py-4 sm:p-6">
+        {section === 'control' && <nav aria-label="แท็บย่อยควบคุมงาน" className="flex flex-wrap gap-1 border-b border-slate-200">
+          {controlViews.map(({ id, label, icon: Icon }) => <a key={id} href={'#' + id} aria-current={page.id === id ? 'page' : undefined}
+            className={`inline-flex items-center gap-2 border-b-2 px-3 py-2 text-sm font-semibold ${page.id === id ? 'border-blue-800 text-blue-900' : 'border-transparent text-slate-600 hover:text-blue-900'}`}>
+            <Icon size={16} aria-hidden="true" />{label}
+          </a>)}
+        </nav>}
         {(!state || !online) && <div className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900" role="status">
           <AlertTriangle size={17} />{readError ? 'ติดต่อ backend ไม่ได้ · ' + readError : 'กำลังเชื่อมต่อสถานี…'}
           {readError && <button className="font-bold underline" onClick={() => void refresh()}>เชื่อมต่ออีกครั้ง</button>}
         </div>}
         {state && <>
-          <div hidden={page.id === 'setup'}><Operations state={state} online={online} page={page.id === 'logs' ? 'logs' : 'control'}
+          <div hidden={page.id === 'setup' || maintenance}><Operations state={state} online={online} page={page.id === 'logs' ? 'logs' : 'control'}
             onCommand={action => mutate(action, {})} onSubmitOrder={(slots, orderId) => mutate('orders', { order_id: orderId, slots })} /></div>
           <div hidden={page.id !== 'setup'}><Setup state={state} online={online}
             onMove={point => mutate('move', { point })} onStop={() => mutate('stop', {})}
             onSave={(config: StationConfig) => mutate('config', config, 'PUT')} /></div>
         </>}
+        {maintenance && <Maintenance hardware={hardware} stationPhase={state?.phase ?? 'stopped'} online={online} />}
       </main>
     </div>
   </div>;

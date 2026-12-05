@@ -34,6 +34,11 @@ def pose(point):
     return [10 * number, number + 3, 100 - number, -number]
 
 
+def bow_approach(contact):
+    x, y, z, r = contact
+    return (x, y, z + 10, r)
+
+
 class RecordingRobot:
     def __init__(self, test):
         self.test = test
@@ -121,7 +126,8 @@ class StationTests(unittest.TestCase):
             route.extend((point, "P14", "P10", "P14"))
         route.extend(("P13", "P15", "P13", "P17", "P16", "P13", "P11", "P12", "P11"))
         self.assertEqual([event[1] for event in self.trace if event[0] == "MovJ"],
-                         [tuple(pose(point)) for point in route])
+                         [bow_approach(pose(point)) if point == "P15" else tuple(pose(point))
+                          for point in route])
 
     def test_repeated_slots_follow_exact_pick_drop_and_finishing_sequence(self):
         self.submit("ORD-001", [1, 1, 5])
@@ -139,11 +145,12 @@ class StationTests(unittest.TestCase):
                 ("MovJ", tuple(pose("P14"))),
             ])
         expected.extend([
-            ("MovJ", tuple(pose("P13"))), ("MovJ", tuple(pose("P15"))),
+            ("MovJ", tuple(pose("P13"))), ("MovJ", bow_approach(pose("P15"))),
+            ("MovL", tuple(pose("P15"))),
             ("DO", 9, True), ("wait", 0.5), ("DO", 9, False),
             ("MovJ", tuple(pose("P13"))), ("MovJ", tuple(pose("P17"))), ("MovJ", tuple(pose("P16"))),
             ("DO", 10, True), ("wait", 0.5), ("DO", 10, False),
-            ("MovJ", tuple(pose("P13"))),
+            ("MovJ", tuple(pose("P13")), 30),
             ("MovJ", tuple(pose("P11"))), ("MovJ", tuple(pose("P12")), 30),
             ("wait", 1), ("MovJ", tuple(pose("P11"))),
             ("DO", 6, True), ("wait", 10), ("DO", 6, False),
@@ -330,6 +337,8 @@ class StationTests(unittest.TestCase):
         self.assertEqual(state["history"][0]["status"], "completed")
         self.assertEqual(state["history"][0]["point"], "P11")
         self.assert_transfer_route(("P9",))
+        self.assertEqual([event for event in self.trace if event[0] == "MovJ" and len(event) == 3],
+                         [("MovJ", tuple(pose("P13")), 30), ("MovJ", tuple(pose("P12")), 30)])
 
     def test_upgrade_preserves_taught_poses_and_adds_newly_mapped_p14(self):
         # Model the actual SQLite settings row produced by the 13-point version.
@@ -364,11 +373,12 @@ class StationTests(unittest.TestCase):
         self.assertEqual([event for event in self.trace if event[0] == "MovL"], [
             ("MovL", (161.27, 252.20, -72, -33)), ("MovL", (161.27, 252.20, -62, -33)),
             ("MovL", (201.27, 292.20, -72, -33)), ("MovL", (201.27, 292.20, -62, -33)),
+            ("MovL", (164, 371, -80, -202)),
         ])
         route = ("P3", "P14", "P10", "P14", "P4", "P14", "P10", "P14",
                  "P13", "P15", "P13", "P17", "P16", "P13", "P11", "P12", "P11")
         self.assertEqual([event[1] for event in self.trace if event[0] == "MovJ"],
-                         [tuple(points[name]) for name in route])
+                         [(164, 371, -70, -202) if name == "P15" else tuple(points[name]) for name in route])
 
     def test_legacy_upgrade_fills_only_empty_pickups_and_transfer_points_once(self):
         old_points = dict.fromkeys(POINTS)

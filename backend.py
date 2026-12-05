@@ -16,6 +16,8 @@ from pathlib import Path
 import socket
 import sqlite3
 from threading import Condition, Event, Thread
+from time import time_ns
+from urllib.error import HTTPError
 from urllib.request import Request as URLRequest, urlopen
 from uuid import uuid4
 
@@ -26,8 +28,10 @@ import uvicorn
 
 if __package__:
     from .dobot_api import DASHBOARD_PORT, MOTION_PORT, HardwareRobot
+    from .maintenance_robot import LEASE, PhysicalMaintenance
 else:
     from dobot_api import DASHBOARD_PORT, MOTION_PORT, HardwareRobot
+    from maintenance_robot import LEASE, PhysicalMaintenance
 
 # MG400 controller on the robot LAN. The web dashboard listens on localhost.
 ROBOT_IP = "192.168.1.6"
@@ -36,20 +40,32 @@ DIST = ROOT / "dist"
 MAX_BODY = 1024 * 1024
 
 
-def firebase_latest_url():
+def firebase_base_url():
     base = os.getenv("FIREBASE_RTDB_URL")
     if base is None:
         try:
             base = (ROOT / "data" / "firebase_url.txt").read_text(encoding="utf-8-sig")
         except FileNotFoundError:
             return ""
-    base = base.strip().rstrip("/")
-    return base + "/robot_queue/latest.json" if base else ""
+    return base.strip().rstrip("/")
 
 
-LATEST_URL = firebase_latest_url()
+FIREBASE_BASE = firebase_base_url()
+LATEST_URL = FIREBASE_BASE + "/robot_queue/latest.json" if FIREBASE_BASE else ""
+MAINTENANCE_URL = FIREBASE_BASE + "/maintenance/control.json" if FIREBASE_BASE else ""
 MAX_RESPONSE_BYTES = 1024 * 1024
+CONTROL_MAX_BYTES = 16 * 1024
+CONTROL_MAX_AGE_MS = 1500
+CONTROL_FUTURE_TOLERANCE_MS = 250
 
+MAINTENANCE_STOP_REASONS = {
+    "operator": "ผู้ใช้กดหยุดการควบคุมหุ่นจริง",
+    "focus": "หยุด Maintenance เมื่อหน้าควบคุมเสียโฟกัสหรือถูกซ่อน",
+    "navigation": "หยุด Maintenance เมื่อออกจากหน้าควบคุมหรือเปลี่ยนจอย",
+    "telemetry": "หยุด Maintenance เพราะหน้าเว็บอ่านสถานะหุ่นไม่ได้ระหว่างควบคุม",
+    "input": "หยุด Maintenance เพราะหน้าเว็บยืนยันการส่งคำสั่งจอยไม่ได้",
+    "remote": "หยุด Maintenance เพราะสัญญาณจอย Quest ไม่พร้อม",
+}
 
 SLOT_POINTS = {1: ("P1", "P2"), 2: ("P3", "P4"), 3: ("P5", "P6"),
                4: ("P7",), 5: ("P8",), 6: ("P9",)}
@@ -133,6 +149,10 @@ class Station:
         self.robot_ip = robot_ip
         self.cv = Condition()
         self.run = None
+        self.maintenance = None
+        self.maintenance_id = None
+        self.maintenance_worker = None
+        self.maintenance_result = None
         self.closing = False
         self.phase = "stopped"
         self.error = None
@@ -154,7 +174,9 @@ class Station:
             return {"mode": self.mode, "phase": self.phase, "running": self.phase in ("idle", "working"),
                     "robot": {"ip": self.robot_ip, "dashboard_port": DASHBOARD_PORT,
                              "motion_port": MOTION_PORT,
-                             "connected": self.mode == "hardware" and bool(self.run and self.run.connected)},
+                             "connected": self.mode == "hardware" and bool(
+                                 (self.run and self.run.connected) or
+                                 (self.maintenance and self.maintenance.status()["phase"] in ("ready", "moving", "releasing")))},
                     "manual_point": self.run.manual_point if self.run else None,
                     "manual_result": self.manual_result.copy() if self.manual_result else None,
                     "error": self.error, "active": self.active.copy() if self.active else None,
@@ -164,7 +186,7 @@ class Station:
 
     def configure(self, data):
         with self.cv:
-            if self.run:
+            if self.run or self.maintenance:
                 raise StateConflict("หยุดระบบก่อนแก้ไขการตั้งค่า")
             config = validate_config(data, self.config["points"])
             self.store.save_config(config)
@@ -197,7 +219,7 @@ class Station:
 
     def _start_run(self, manual_point=None):
         with self.cv:
-            if self.closing or self.run:
+            if self.closing or self.run or self.maintenance:
                 raise StateConflict("ระบบกำลังทำงานหรือกำลังหยุด")
             if manual_point and self.config["points"].get(manual_point) is None:
                 raise StateConflict(f"{manual_point} ยังไม่มีพิกัดที่บันทึก")
@@ -227,16 +249,87 @@ class Station:
                 self.error = str(exc)
                 raise
 
+    def maintenance_state(self):
+        with self.cv:
+            status = self.maintenance.status() if self.maintenance else self.maintenance_result or {}
+            home = status.get("home") if self.maintenance else self.config["points"].get("P13")
+            return {"active": self.maintenance is not None, "phase": status.get("phase", "stopped"),
+                    "source": status.get("source"), "pose": status.get("pose"), "home_pose": home,
+                    "suction": status.get("suction"), "message": status.get("message") or None,
+                    "neutral_seen": status.get("neutral_seen", False), "accepted_mode": status.get("accepted_mode"),
+                    "accepted_clutch": status.get("accepted_clutch"),
+                    "centering_jog": status.get("centering_jog", False),
+                    "jog_speed_pct": status.get("jog_speed_pct", 0),
+                    "moves_sent": status.get("moves_sent", 0), "last_target": status.get("last_target"),
+                    "error": status.get("message") if status.get("phase") == "fault" else None}
+
+    def arm_maintenance(self, source):
+        if source not in ("local", "firebase"):
+            raise ValueError("เลือกจอยบนเว็บหรือ Firebase")
+        with self.cv:
+            if self.mode != "hardware":
+                raise StateConflict("เปิดโหมด MG400 จริงที่สถานีแขนกลจริง")
+            if self.closing or self.run or self.maintenance:
+                raise StateConflict("หยุดงานที่กำลังควบคุมแขนก่อนเปิด Maintenance")
+            if source == "firebase" and not MAINTENANCE_URL:
+                raise StateConflict("ตั้งค่า Firebase URL ก่อนเปิดจอย Quest")
+            home_pose = self.config["points"].get("P13")
+            if home_pose is None:
+                raise StateConflict("บันทึกพิกัด Home ที่ P13 ก่อนเปิด Maintenance")
+            robot = HardwareRobot(self.robot_ip, self.config["conveyor_do"], maintenance=True)
+            session = PhysicalMaintenance(robot, maintenance_snapshot, source=source, home_pose=tuple(home_pose))
+            token = uuid4().hex
+            worker = Thread(target=self._run_maintenance, args=(session,), name="physical-maintenance")
+            self.maintenance = session
+            self.maintenance_id = token
+            self.maintenance_worker = worker
+            try:
+                worker.start()
+            except RuntimeError:
+                self.maintenance = self.maintenance_id = self.maintenance_worker = None
+                raise
+            self.phase = "maintenance"
+            self.error = None
+            self._log(f"เปิด Maintenance · {source}")
+            return token
+
+    def _run_maintenance(self, session):
+        try:
+            session.run()
+            result = session.status()
+        except Exception as exc:
+            result = {**session.status(), "phase": "fault", "message": str(exc) or type(exc).__name__}
+        with self.cv:
+            self.maintenance_result = result
+            self.error = result.get("message") if result["phase"] == "fault" else None
+            self.phase = "fault" if self.error else "stopped"
+            self._log(result.get("message") or "ปิด Maintenance แล้ว")
+            self.maintenance = self.maintenance_id = self.maintenance_worker = None
+            self.cv.notify_all()
+
+    def maintenance_session(self, token, source=None):
+        with self.cv:
+            if not self.maintenance or self.maintenance_id != token:
+                raise StateConflict("เซสชันนี้ไม่ได้ควบคุมแขน")
+            if source and self.maintenance.source != source:
+                raise StateConflict("แหล่งคำสั่งไม่ตรงกับเซสชัน")
+            return self.maintenance
+
     def stop(self):
         with self.cv:
             run = self.run
-            if not run:
+            session = self.maintenance
+            if not run and not session:
                 return
-            run.stop.set()
+            if run:
+                run.stop.set()
             self.phase = "stopping"
             self.cv.notify_all()
         # Motion Sync waits on another socket. Halt must be available throughout travel.
-        run.robot.halt()
+        if session:
+            session.stop()
+        else:
+            run.robot.halt()
 
     def _poll(self, run):
         while not run.stop.is_set():
@@ -389,13 +482,14 @@ class Station:
             self._move(run, index, "P14")
         last = len(order["slots"])
         self._move(run, last, "P13")
-        self._move(run, last, "P15")
+        self._move(run, last, "P15", dz=10)
+        self._move(run, last, "P15", "MovL")
         self._pulse(run, last, "P15", 9, 0.5)
         self._move(run, last, "P13")
         self._move(run, last, "P17")
         self._move(run, last, "P16")
         self._pulse(run, last, "P16", 10, 0.5)
-        self._move(run, last, "P13")
+        self._move(run, last, "P13", speed_percent=30)
         self._move(run, last, "P11")
         self._move(run, last, "P12", speed_percent=30)
         self._step(run, last, "Wait 1 s · P12", "P12")
@@ -407,11 +501,14 @@ class Station:
         with self.cv:
             self.closing = True
             run = self.run
+            maintenance_worker = self.maintenance_worker
         try:
             self.stop()
         finally:
             if run:
                 run.worker.join()
+            if maintenance_worker:
+                maintenance_worker.join()
             with self.cv:
                 self.store.db.close()
 
@@ -441,28 +538,94 @@ def validate_order(payload):
     return order
 
 
+def read_firebase_json(url, timeout, limit):
+    request = URLRequest(url, headers={"Accept": "application/json"}, method="GET")
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            raw = response.read(limit + 1)
+    except HTTPError as error:
+        error.close()
+        raise
+    except HTTPReadError as error:
+        raise OSError(f"Incomplete Firebase response: {error}") from error
+    if len(raw) > limit:
+        raise ValueError(f"Firebase response exceeds the {limit}-byte limit")
+    return json.loads(raw)
+
+
 def fetch_latest(timeout=5.0):
     """Get the current paid order, or None if the queue is empty or unpaid.
 
     Transport failures raise OSError and malformed data raises ValueError.
     The caller owns retry timing and order_id deduplication.
     """
-    request = URLRequest(LATEST_URL, headers={"Accept": "application/json"}, method="GET")
-    try:
-        with urlopen(request, timeout=timeout) as response:
-            raw = response.read(MAX_RESPONSE_BYTES + 1)
-    except HTTPReadError as error:
-        raise OSError(f"Incomplete Firebase response: {error}") from error
-
-    if len(raw) > MAX_RESPONSE_BYTES:
-        raise ValueError("Firebase order exceeds the 1 MiB response limit")
-    payload = json.loads(raw)
+    payload = read_firebase_json(LATEST_URL, timeout, MAX_RESPONSE_BYTES)
     if payload is None:
         return None
     if isinstance(payload, dict) and isinstance(payload.get("status"), str):
         if payload["status"] != "paid":
             return None
     return validate_order(payload)
+
+
+def validate_maintenance_control(payload):
+    if not isinstance(payload, dict) or payload.get("mode") not in ("jog", "hand"):
+        raise ValueError("Invalid maintenance mode")
+    control = {"mode": payload["mode"]}
+    for key in ("seq", "timestamp_ms"):
+        value = payload.get(key)
+        if type(value) is not int or not 0 <= value <= 2**53 - 1:
+            raise ValueError(f"Expected a non-negative safe integer for {key}")
+        control[key] = value
+    for key in ("clutch", "estop", "home", "suction"):
+        if type(payload.get(key)) is not bool:
+            raise ValueError(f"Expected boolean {key}")
+        control[key] = payload[key]
+    speed = payload.get("speed_pct")
+    # The stick sets free Jog speed. This field also travels with Home and Hand requests.
+    if type(speed) is not int or not (speed == 10 or 20 <= speed <= 80):
+        raise ValueError("Unsupported maintenance speed")
+    control["speed_pct"] = speed
+    for key in ("jog", "hand_mm"):
+        source = payload.get(key)
+        if not isinstance(source, dict):
+            raise ValueError(f"Expected axes in {key}")
+        axes = {}
+        for axis in ("x", "y", "z", "r"):
+            value = source.get(axis)
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError(f"Expected finite {key}.{axis}")
+            if key == "jog" and not -1 <= value <= 1:
+                raise ValueError(f"Jog {axis} is out of range")
+            axes[axis] = value
+        if key == "hand_mm":
+            if type(source.get("calibrated")) is not bool:
+                raise ValueError("Expected boolean calibrated")
+            axes["calibrated"] = source["calibrated"]
+        control[key] = axes
+    return control
+
+
+def maintenance_snapshot(physical: bool = False):
+    """Read a controller sample using the freshness window of the selected target."""
+    snapshot = {"status": "unconfigured", "control": None, "age_ms": None}
+    if not MAINTENANCE_URL:
+        return snapshot
+    try:
+        payload = read_firebase_json(MAINTENANCE_URL, timeout=1.5, limit=CONTROL_MAX_BYTES)
+        if payload is None:
+            return {**snapshot, "status": "empty"}
+        control = validate_maintenance_control(payload)
+    except OSError:
+        return {**snapshot, "status": "unavailable"}
+    except (ValueError, OverflowError, RecursionError):
+        return {**snapshot, "status": "invalid"}
+    age_ms = time_ns() // 1_000_000 - control["timestamp_ms"]
+    if age_ms < -CONTROL_FUTURE_TOLERANCE_MS:
+        return {**snapshot, "status": "invalid"}
+    max_age_ms = round(1000 * LEASE) if physical else CONTROL_MAX_AGE_MS
+    return {"status": "stale" if age_ms >= max_age_ms else "ready",
+            "control": control, "age_ms": max(0, age_ms), "max_age_ms": max_age_ms}
 
 
 def bow_transfer_pose(points):
@@ -689,6 +852,41 @@ def create_app(station, port, dist=DIST):
     @app.get("/api/state")
     def get_state():
         return station.state()
+
+    app.get("/api/maintenance/control")(maintenance_snapshot)
+
+    @app.get("/api/maintenance/state")
+    def physical_maintenance_state():
+        return station.maintenance_state()
+
+    @app.post("/api/maintenance/arm", status_code=202)
+    def arm_maintenance(data: dict = Depends(json_object)):
+        if set(data) != {"source"}:
+            raise ValueError("ส่งชื่อแหล่งคำสั่งจากหน้า Maintenance")
+        return {"session_id": station.arm_maintenance(data["source"])}
+
+    @app.post("/api/maintenance/input")
+    def maintenance_input(data: dict = Depends(json_object)):
+        session = station.maintenance_session(data.get("session_id"), "local")
+        control = validate_maintenance_control(data.get("control"))
+        session.submit(control)
+        return {"ok": True}
+
+    @app.post("/api/maintenance/permit")
+    def maintenance_permit(data: dict = Depends(json_object)):
+        session = station.maintenance_session(data.get("session_id"), "firebase")
+        seq = data.get("seq")
+        if type(data.get("held")) is not bool or type(seq) is not int or not 0 <= seq <= 2**53 - 1:
+            raise ValueError("ส่งสถานะปุ่มอนุญาตพร้อมลำดับคำสั่ง")
+        session.permit(data["held"], seq)
+        return {"ok": True}
+
+    @app.post("/api/maintenance/disarm")
+    def disarm_maintenance(data: dict = Depends(json_object)):
+        cause = data.get("cause")
+        reason = MAINTENANCE_STOP_REASONS.get(cause) if isinstance(cause, str) else None
+        station.maintenance_session(data.get("session_id")).stop(reason or "หยุด Maintenance แล้ว")
+        return {"ok": True}
 
     @app.post("/api/orders", status_code=201)
     def add_order(data: dict = Depends(json_object)):

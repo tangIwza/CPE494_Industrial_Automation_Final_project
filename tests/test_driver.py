@@ -137,11 +137,150 @@ class DriverTests(unittest.TestCase):
         self.assertIn((29999, "DisableRobot()"), self.commands)
         self.assertFalse(any(command.startswith("DO") for _, command in self.commands))
 
+    def test_maintenance_reads_measured_pose_in_selected_frames_and_owns_only_vacuum(self):
+        maintenance = HardwareRobot("controller.invalid", 2, maintenance=True)
+        try:
+            maintenance.open()
+            self.assertIn((29999, "User(0)"), self.commands)
+            self.assertIn((29999, "Tool(0)"), self.commands)
+            for payload in ("220,72,-6,-119", "220,72,-6,-119,", "220,72,-6,-119,0,0"):
+                with self.subTest(payload=payload):
+                    self.reply = lambda cmd: f"0,{{{payload}}},{cmd};" if cmd == "GetPose()" else f"0,{{}},{cmd};"
+                    self.assertEqual(maintenance.pose(), (220.0, 72.0, -6.0, -119.0))
+                    self.assertEqual(self.commands[-1], (29999, "GetPose()"))
+            with self.assertRaises(ValueError):
+                maintenance.output(2, True)
+            maintenance.output(9, True)
+            maintenance.output(9, False)
+            maintenance.output(10, True)
+        finally:
+            maintenance.close()
+        self.assertEqual(self.commands[-4:], [(29999, "ResetRobot()"), (29999, "DOExecute(9,0)"),
+                                               (29999, "DOExecute(10,0)"), (29999, "DisableRobot()")])
+        self.assertFalse(any(cmd.startswith("DOExecute(2,") for _, cmd in self.commands))
+
+    def test_missing_nonfinite_and_ambiguous_pose_stop_the_session(self):
+        for payload in ("1,2,3", "1,2,3,", "1,2,3,NaN", "inf,2,3,4", "1,2,3,4,0,5", "1,2,,4"):
+            with self.subTest(payload=payload):
+                maintenance = HardwareRobot("controller.invalid", 2, maintenance=True)
+                self.reply = lambda cmd: f"0,{{{payload}}},{cmd};" if cmd == "GetPose()" else f"0,{{}},{cmd};"
+                try:
+                    maintenance.open()
+                    with self.assertRaisesRegex(RobotError, "GetPose"):
+                        maintenance.pose()
+                    with self.assertRaisesRegex(RobotError, "stopped"):
+                        maintenance.move("MovL", (1, 2, 3, 4))
+                finally:
+                    maintenance.close()
+        self.assertFalse(any(cmd.startswith("MovL(") for _, cmd in self.commands))
+
     def test_halt_before_open_never_connects(self):
         self.robot.halt()
         with self.assertRaisesRegex(RobotError, "stopped"):
             self.robot.open()
         self.assertFalse(self.commands)
+
+    def test_cancel_jog_resets_on_original_connection_and_requires_idle(self):
+        robot = HardwareRobot("controller.invalid", 2, maintenance=True)
+        self.addCleanup(robot.close)
+        entered_sync, idle = threading.Event(), threading.Event()
+        modes = iter((7, 5))
+        failures = []
+
+        def reply(cmd):
+            if cmd == "Sync()" and not idle.is_set():
+                entered_sync.set()
+                if not idle.wait(1):
+                    raise AssertionError("cancellation never checked the controller mode")
+            if cmd == "RobotMode()":
+                mode = next(modes)
+                if mode == 5:
+                    idle.set()
+                return f"0,{{{mode}}},{cmd};"
+            return f"0,{{}},{cmd};"
+
+        def move():
+            try:
+                robot.move("MovL", [1, 2, 3, 4], speed_percent=10, cancelled=cancelled)
+            except Exception as exc:
+                failures.append(exc)
+
+        self.reply = reply
+        robot.open()
+        cancelled = threading.Event()
+        worker = threading.Thread(target=move, daemon=True)
+        worker.start()
+        self.assertTrue(entered_sync.wait(1))
+        cancelled.set()
+        with patch("dobot_api.socket.create_connection", side_effect=AssertionError("unexpected reconnect")):
+            robot.cancel_jog()
+            worker.join(1)
+            self.assertFalse(worker.is_alive())
+            self.assertFalse(failures)
+            before = list(self.commands)
+            robot.move("MovL", [1, 2, 3, 5], speed_percent=10, cancelled=cancelled)
+            self.assertEqual(self.commands, before)
+            robot.move("MovL", [1, 2, 3, 6], speed_percent=10, cancelled=threading.Event())
+        self.assertEqual(self.commands.count((29999, "EnableRobot()")), 1)
+        self.assertEqual(self.commands.count((29999, "ResetRobot()")), 1)
+        self.assertEqual(self.commands.count((29999, "RobotMode()")), 2)
+        self.assertEqual(self.commands[-1], (30003, "Sync()"))
+        self.assertFalse(any(cmd == "DisableRobot()" for _, cmd in self.commands))
+
+    def test_cancel_jog_rejects_controller_fault_and_never_reenables(self):
+        robot = HardwareRobot("controller.invalid", 2, maintenance=True)
+        self.addCleanup(robot.close)
+        robot.open()
+        self.reply = lambda cmd: f"0,{{9}},{cmd};" if cmd == "RobotMode()" else f"0,{{}},{cmd};"
+        with self.assertRaises(RobotError):
+            robot.cancel_jog()
+        self.assertEqual(self.commands.count((29999, "EnableRobot()")), 1)
+        self.assertIn((29999, "ResetRobot()"), self.commands)
+        self.assertIn((29999, "RobotMode()"), self.commands)
+        self.assertFalse(any(cmd.startswith("Mov") for _, cmd in self.commands))
+
+    def test_continuous_jog_queues_blended_points_and_flushes_before_regular_motion(self):
+        robot = HardwareRobot("controller.invalid", 2, maintenance=True)
+        self.addCleanup(robot.close)
+        robot.open()
+        self.assertIn((29999, "User(0)"), self.commands)
+        self.assertIn((29999, "Tool(0)"), self.commands)
+        self.commands.clear()
+        token = threading.Event()
+        self.assertTrue(robot.queue_jog((220, 72, -1, -119), 20, cancelled=token))
+        self.assertTrue(robot.queue_jog((220, 73, -1, -118), 80, cancelled=token))
+        token.set()
+        self.reply = lambda cmd: f"0,{{5}},{cmd};" if cmd == "RobotMode()" else f"0,{{}},{cmd};"
+        robot.cancel_jog()
+        self.assertFalse(robot.queue_jog((220, 74, -1, -118), 50, cancelled=token))
+        robot.move("MovL", (220, 75, -1, -118), speed_percent=40)
+        self.assertEqual(self.commands, [
+            (30003, "MovL(220.000000,72.000000,-1.000000,-119.000000,SpeedL=20,CP=50)"),
+            (30003, "MovL(220.000000,73.000000,-1.000000,-118.000000,SpeedL=80,CP=50)"),
+            (29999, "ResetRobot()"), (29999, "RobotMode()"),
+            (30003, "MovL(220.000000,75.000000,-1.000000,-118.000000,SpeedL=40)"), (30003, "Sync()"),
+        ])
+
+    def test_continuous_jog_rejects_wrong_owner_invalid_speed_and_unconfirmed_insertion(self):
+        token = threading.Event()
+        point = (220, 72, -1, -119)
+        with self.assertRaises(RobotError):
+            self.robot.queue_jog(point, 40, cancelled=token)
+        robot = HardwareRobot("controller.invalid", 2, maintenance=True)
+        self.addCleanup(robot.close)
+        robot.open()
+        self.commands.clear()
+        for speed in (19, 81, 20.5, None):
+            with self.subTest(speed=speed), self.assertRaises(ValueError):
+                robot.queue_jog(point, speed, cancelled=token)
+        self.assertEqual(self.commands, [])
+        self.reply = lambda cmd: None if cmd.startswith("MovL") else f"0,{{}},{cmd};"
+        with self.assertRaisesRegex(RobotError, "not confirmed"):
+            robot.queue_jog(point, 40, cancelled=token)
+        with self.assertRaisesRegex(RobotError, "stopped"):
+            robot.queue_jog(point, 40, cancelled=token)
+        self.assertEqual(sum(cmd.startswith("MovL") for _, cmd in self.commands), 1)
+        self.assertIn((29999, "ResetRobot()"), self.commands)
 
     def test_controller_fault_is_reported_and_command_is_not_retried(self):
         self.robot.open()

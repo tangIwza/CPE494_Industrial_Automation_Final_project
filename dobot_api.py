@@ -61,7 +61,7 @@ class DobotConnection:
 
 
 class DobotMotion(DobotConnection):
-    def queue_move(self, kind, pose, speed_percent=None):
+    def queue_move(self, kind, pose, speed_percent=None, *, blend_percent=None, timeout=2):
         if kind not in ("MovJ", "MovL"):
             raise ValueError("Motion must be MovJ or MovL")
         if len(pose) != 4 or any(type(v) not in (int, float) or not math.isfinite(v) for v in pose):
@@ -72,7 +72,11 @@ class DobotMotion(DobotConnection):
                 raise ValueError("Move speed must be 1–100")
             parameter = "SpeedJ" if kind == "MovJ" else "SpeedL"
             arguments.append(f"{parameter}={speed_percent}")
-        self.command(f"{kind}({','.join(arguments)})")
+        if blend_percent is not None:
+            if type(blend_percent) is not int or not 0 <= blend_percent <= 100:
+                raise ValueError("Continuous path ratio must be 0–100")
+            arguments.append(f"CP={blend_percent}")
+        self.command(f"{kind}({','.join(arguments)})", timeout=timeout)
 
     def sync(self):
         self.command("Sync()", timeout=60)
@@ -81,14 +85,20 @@ class DobotMotion(DobotConnection):
 class HardwareRobot:
     """A single explicitly armed session. Create another instance after a stop."""
 
-    def __init__(self, ip, conveyor_do, speed_percent=100, *, motion_only=False):
+    def __init__(self, ip, conveyor_do, speed_percent=100, *, motion_only=False, maintenance=False):
         if type(conveyor_do) is not int or not 1 <= conveyor_do <= 24 or conveyor_do in (9, 10):
             raise ValueError("Conveyor DO must be 1–24 and distinct from DO9 and DO10")
         if type(speed_percent) is not int or not 1 <= speed_percent <= 100:
             raise ValueError("Speed factor must be 1–100")
+        if motion_only and maintenance:
+            raise ValueError("A motion-only session cannot own maintenance outputs")
         self.ip = ip
-        # A manual waypoint move owns only the axes, including during Stop/close.
-        self.outputs = () if motion_only else (conveyor_do, 9, 10)
+        self._maintenance = maintenance
+        self.outputs = (conveyor_do, 9, 10)
+        if motion_only:
+            self.outputs = ()
+        elif maintenance:
+            self.outputs = (9, 10)
         self.speed_percent = speed_percent
         self._gate = threading.Lock()
         self._move_lock = threading.Lock()
@@ -135,17 +145,84 @@ class HardwareRobot:
                 raise RobotError(f"{exc}. Shutdown: {cleanup}") from exc
             raise RobotError(str(exc)) from exc
 
-    def move(self, kind, pose, speed_percent=None):
+    def pose(self):
+        """Read measured Cartesian X/Y/Z in millimetres and R in degrees in User 0 / Tool 0."""
+        try:
+            with self._gate:
+                self._check_ready()
+                payload = self._dashboard.command("GetPose()", timeout=0.5)
+                try:
+                    values = tuple(float(value) for value in payload.strip().removesuffix(",").split(","))
+                except ValueError as exc:
+                    raise RobotError("GetPose() returned invalid coordinates") from exc
+                # Four-axis coordinate displays may pad X,Y,Z,R with two unused zero axes.
+                if len(values) == 6 and values[4:] == (0, 0):
+                    values = values[:4]
+                if len(values) != 4 or not all(math.isfinite(value) for value in values):
+                    raise RobotError("GetPose() requires four finite MG400 coordinates X,Y,Z,R")
+                self._check_stop()
+                return values
+        except RobotError as exc:
+            self._halt_after_failure(exc)
+            raise
+
+    def move(self, kind, pose, speed_percent=None, *, cancelled=None):
         try:
             with self._move_lock:
                 with self._gate:
                     self._check_ready()
+                    # Release may win the gate before this increment was submitted.
+                    if cancelled is not None and cancelled.is_set():
+                        return
                     motion = self._motion
                     motion.queue_move(kind, pose, speed_percent)
                 # Sync can block for the whole move. The Stop path uses 29999
                 # independently and can interrupt this socket's pending receive.
                 motion.sync()
                 self._check_stop()
+        except RobotError as exc:
+            self._halt_after_failure(exc)
+            raise
+
+    def queue_jog(self, pose, speed_percent, *, cancelled):
+        """Submit one planner-bounded lookahead target. An ACK confirms queue insertion."""
+        if not self._maintenance:
+            raise RobotError("Continuous jog requires a maintenance session")
+        if type(speed_percent) is not int or not 20 <= speed_percent <= 80:
+            raise ValueError("Jog speed must be 20–80")
+        try:
+            with self._move_lock, self._gate:
+                self._check_ready()
+                if cancelled.is_set():
+                    return False
+                # CP applies between this point and the following queued point only.
+                self._motion.queue_move("MovL", pose, speed_percent, blend_percent=50, timeout=0.2)
+                self._check_stop()
+                return True
+        except RobotError as exc:
+            self._halt_after_failure(exc)
+            raise
+
+    def cancel_jog(self):
+        """Clear planned maintenance motion and confirm the arm is enabled and idle."""
+        if not self._maintenance:
+            raise RobotError("Only maintenance increments can be cancelled")
+        try:
+            with self._gate:
+                self._check_ready()
+                self._dashboard.command("ResetRobot()", timeout=0.2)
+            # Reset acknowledgement alone does not confirm that braking has ended.
+            deadline = time.monotonic() + 0.45
+            while True:
+                with self._gate:
+                    self._check_ready()
+                    mode = self._dashboard.command("RobotMode()", timeout=0.15).strip().rstrip(",").strip()
+                    self._check_stop()
+                if mode == "5":  # enabled, idle
+                    return
+                if mode != "7" or time.monotonic() >= deadline:
+                    raise RobotError(f"MG400 did not confirm enabled idle after Grip release (RobotMode={mode})")
+                self._stopped.wait(0.025)
         except RobotError as exc:
             self._halt_after_failure(exc)
             raise

@@ -1,0 +1,69 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createElement } from 'react';
+import { renderToString } from 'react-dom/server';
+import { isUrgentLocalInput, useMaintenanceHardware } from '../src/useMaintenanceHardware.ts';
+
+const zero = { x: 0, y: 0, z: 0, r: 0 };
+const center = { mode: 'jog', clutch: true, home: false, estop: false, jog: zero };
+const right = { ...center, jog: { ...zero, x: 1 } };
+const left = { ...center, jog: { ...zero, x: -1 } };
+const almostCenter = { ...center, jog: { ...zero, x: 0.08 } };
+
+test('centering a moving stick bypasses outstanding writes once, then steering waits', () => {
+  assert.equal(isUrgentLocalInput(right, center), true);
+  assert.equal(isUrgentLocalInput(center, left), false);
+  assert.equal(isUrgentLocalInput(center, center), false);
+  assert.equal(isUrgentLocalInput(right, left), false);
+  const stillRotating = { ...center, jog: { ...zero, r: 0.25 } };
+  assert.equal(isUrgentLocalInput(right, stillRotating), false);
+  assert.equal(isUrgentLocalInput(stillRotating, center), true);
+  assert.equal(isUrgentLocalInput(right, almostCenter), true);
+  assert.equal(isUrgentLocalInput(almostCenter, center), false);
+  assert.equal(isUrgentLocalInput(right, { ...center, jog: { ...zero, x: 0.06, y: 0.08 } }), false);
+});
+
+test('stop and release keep priority and zero jog fields do not prioritize Home or Hand', () => {
+  assert.equal(isUrgentLocalInput(null, { ...center, estop: true }), true);
+  assert.equal(isUrgentLocalInput(center, { ...center, clutch: false }), true);
+  assert.equal(isUrgentLocalInput(right, { ...center, home: true }), false);
+  assert.equal(isUrgentLocalInput(right, { ...center, mode: 'hand' }), false);
+  assert.equal(isUrgentLocalInput(null, center), false);
+});
+
+test('a center packet overtakes an outstanding move but a newer direction waits for both acknowledgements', async t => {
+  t.after(() => { delete globalThis.document; });
+  globalThis.document = { hidden: false };
+  const posted = [];
+  const replies = [];
+  const ok = body => ({ ok: true, json: async () => body });
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/arm')) return ok({ session_id: 'mock-grip' });
+    assert.equal(url, '/api/maintenance/input');
+    const { session_id, control } = JSON.parse(options.body);
+    assert.equal(session_id, 'mock-grip');
+    posted.push(control.seq);
+    return new Promise(resolve => { replies.push(() => resolve(ok({ ok: true }))); });
+  });
+  let hardware;
+  function Controller() {
+    hardware = useMaintenanceHardware(true, true, 'local');
+    return null;
+  }
+  renderToString(createElement(Controller));
+  await hardware.arm();
+  hardware.input({ ...right, seq: 1 });
+  hardware.input({ ...almostCenter, seq: 2 });
+  hardware.input({ ...left, seq: 3 });
+  hardware.input({ ...center, seq: 4 });
+  assert.deepEqual(posted, [1, 2]);
+  replies[1]();
+  await new Promise(resolve => setImmediate(resolve));
+  hardware.input({ ...left, seq: 5 });
+  assert.deepEqual(posted, [1, 2]);
+  replies[0]();
+  await new Promise(resolve => setImmediate(resolve));
+  hardware.input({ ...left, seq: 6 });
+  assert.deepEqual(posted, [1, 2, 6]);
+  replies[2]();
+});

@@ -26,7 +26,7 @@ const slots = [
 
 const phaseText: Record<string, string> = {
   stopped: 'หยุดอยู่', starting: 'กำลังเริ่มระบบ', idle: 'รอออเดอร์', working: 'กำลังหยิบชิ้นงาน',
-  manual: 'กำลังเคลื่อนไปตามจุดที่เลือก', stopping: 'กำลังหยุด', fault: 'ระบบขัดข้อง',
+  manual: 'กำลังเคลื่อนไปตามจุดที่เลือก', maintenance: 'จอย Maintenance ควบคุมแขน', stopping: 'กำลังหยุด', fault: 'ระบบขัดข้อง',
 };
 const statusText: Record<string, string> = {
   queued: 'อยู่ในคิว', working: 'กำลังทำงาน', completed: 'เสร็จแล้ว', interrupted: 'หยุดกลางคัน', failed: 'ล้มเหลว',
