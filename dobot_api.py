@@ -11,6 +11,7 @@ import time
 DASHBOARD_PORT = 29999  # Enable, robot state and digital outputs
 MOTION_PORT = 30003     # MovJ, MovL and Sync
 FEEDBACK_PORT = 30004   # Receive-only MG400 real-time state
+MAINTENANCE_ACK_TIMEOUT = 0.2  # Keep the shared command gate available for braking.
 
 
 class RobotError(RuntimeError):
@@ -207,7 +208,7 @@ class HardwareRobot:
                     if cancelled is not None and cancelled.is_set():
                         return
                     motion = self._motion
-                    motion.queue_move(kind, pose, speed_percent)
+                    motion.queue_move(kind, pose, speed_percent, timeout=MAINTENANCE_ACK_TIMEOUT if self._maintenance else 2)
                 # Sync can block for the whole move. The Stop path uses 29999
                 # independently and can interrupt this socket's pending receive.
                 motion.sync()
@@ -228,7 +229,7 @@ class HardwareRobot:
                 if cancelled.is_set():
                     return False
                 # CP applies between this point and the following queued point only.
-                self._motion.queue_move("MovL", pose, speed_percent, blend_percent=50, timeout=0.2)
+                self._motion.queue_move("MovL", pose, speed_percent, blend_percent=50, timeout=MAINTENANCE_ACK_TIMEOUT)
                 self._check_stop()
                 return True
         except RobotError as exc:

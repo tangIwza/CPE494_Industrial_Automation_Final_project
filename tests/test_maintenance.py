@@ -22,6 +22,7 @@ class MaintenanceFeedTests(unittest.TestCase):
             "hand_mm": {"x": 124.5, "y": -32, "z": 48.2, "r": 12, "calibrated": True},
         }
         for mocked in (patch.object(backend, "MAINTENANCE_URL", self.url),
+                       patch.object(backend, "QUEST_CLOCK_LEAD_MS", 0),
                        patch.object(backend, "time_ns", return_value=self.now * 1_000_000)):
             mocked.start()
             self.addCleanup(mocked.stop)
@@ -58,7 +59,7 @@ class MaintenanceFeedTests(unittest.TestCase):
                                  (True, True, False, False))
                 self.assertFalse(cmd["hand_mm"]["calibrated"])
         frame.update(clutch=True, home=True, suction=True)
-        frame["left"]["grip"] = .499
+        frame["left"].update(grip=.499, trigger=1)
         frame["right"]["trigger"] = .499
         cmd = self.snapshot(frame)["control"]
         self.assertEqual((cmd["clutch"], cmd["suction"], cmd["home"]), (False, False, False))
@@ -77,6 +78,111 @@ class MaintenanceFeedTests(unittest.TestCase):
         frame["left"]["tracked"] = True
         frame["timestamp_ms"] -= 1500
         self.assertNotIn("quest_y", self.snapshot(frame, physical=True))
+
+    def test_raw_hand_uses_left_trigger_even_when_grip_and_root_clutch_disagree(self):
+        frame = {**self.raw_jog(), "mode": "hand", "hand_mm": self.control["hand_mm"]}
+        for trigger, expected in ((0, False), (.49, False), (.5, True), (1., True)):
+            frame["clutch"] = not expected
+            frame["left"].update(trigger=trigger, grip=int(not expected))
+            for physical in (False, True):
+                with self.subTest(trigger=trigger, physical=physical):
+                    result = self.snapshot(frame, physical=physical)
+                    self.assertEqual(result["status"], "ready")
+                    self.assertIs(result["control"]["clutch"], expected)
+
+    def test_raw_hand_optional_trigger_is_released_when_absent_and_validated_when_present(self):
+        frame = {**self.raw_jog(), "mode": "hand", "clutch": True, "hand_mm": self.control["hand_mm"]}
+        frame["left"]["grip"] = 1.0
+        del frame["left"]["trigger"]
+        sample = self.snapshot(frame, physical=True)
+        self.assertEqual(sample["status"], "ready")
+        self.assertFalse(sample["control"]["clutch"])
+        self.assertEqual(sample["control"]["hand_mm"]["x"], frame["hand_mm"]["x"])
+        for value in (None, True, False, "1", -.01, 1.01, float("nan"), float("inf")):
+            with self.subTest(trigger=value):
+                result = self.snapshot({**frame, "left": {**frame["left"], "trigger": value}}, physical=True)
+                self.assertEqual(result["status"], "invalid")
+                self.assertIsNone(result["control"])
+
+    def test_raw_hand_reads_millimetres_and_keeps_stick_r_and_buttons(self):
+        hand = {"x": 124.5, "y": -32.0, "z": 48.2, "r": 12.0, "calibrated": True}
+        frame = {**self.raw_jog(), "mode": "hand", "hand_mm": hand}
+        frame["right"]["pos"] = {"x": .257, "y": -.684, "z": .572}
+        frame["right"]["rot"] = {"x": 5, "y": 12, "z": 300}
+        frame["left"].update(btn_y=True, pos={"x": 1, "y": 2, "z": 3})
+        for mode in ("jog", "hand"):
+            frame["left"]["trigger"] = int(mode == "jog")
+            frame["mode"] = mode
+            for physical in (False, True):
+                with self.subTest(mode=mode, physical=physical):
+                    sample = self.snapshot(frame, physical=physical)
+                    self.assertEqual(sample["status"], "ready")
+                    self.assertEqual(sample["input_format"], "quest_sticks")
+                    self.assertIs(sample["quest_y"], True)
+                    cmd = sample["control"]
+                    if mode == "hand":
+                        self.assertEqual({axis: cmd["hand_mm"][axis] for axis in "xyz"},
+                                         {axis: hand[axis] for axis in "xyz"})
+                        self.assertIs(cmd["hand_mm"]["calibrated"], True)
+                        self.assertEqual(cmd["hand_mm"]["r"], 0)
+                    self.assertEqual(cmd["mode"], mode)
+                    self.assertTrue(cmd["suction"])
+                    self.assertEqual(cmd["jog"], {"x": -.3, "y": .8, "z": .4, "r": -.7} if mode == "jog"
+                                     else {"x": 0, "y": 0, "z": 0, "r": -.7})
+        del frame["left"]["stick"]
+        del frame["right"]["stick"]["y"]
+        frame["right"]["trigger"] = .49
+        cmd = self.snapshot(frame)["control"]
+        self.assertEqual(cmd["jog"]["r"], -.7)
+        self.assertFalse(cmd["suction"])
+
+    def test_raw_mode_is_required_even_when_left_trigger_is_present(self):
+        frame = self.raw_jog()
+        del frame["mode"]
+        for trigger in (1., 0.):
+            frame["left"]["trigger"] = trigger
+            self.assertEqual(self.snapshot(frame)["status"], "invalid")
+        frame["mode"] = "other"
+        self.assertEqual(self.snapshot(frame)["status"], "invalid")
+
+    def test_calibrated_hand_works_with_no_right_pos_in_raw_or_normalized_packet(self):
+        for raw in (True, False):
+            with self.subTest(raw=raw):
+                hand = dict(self.control["hand_mm"])
+                if raw:
+                    hand.pop("r")
+                sample = {**(self.raw_jog() if raw else self.control), "mode": "hand", "hand_mm": hand}
+                control = self.snapshot(sample, physical=True)["control"]
+                self.assertEqual([control["hand_mm"][a] for a in "xyz"], [124.5, -32, 48.2])
+                self.assertIs(control["hand_mm"]["calibrated"], True)
+
+    def test_raw_hand_never_recovers_missing_or_invalid_hand_mm_from_tracked_right_pos(self):
+        frame = {**self.raw_jog(), "mode": "hand"}
+        frame["right"]["pos"] = {"x": .5, "y": .6, "z": .7}
+        base = self.control["hand_mm"]
+        for hand in (None, {**base, "x": True}, {**base, "y": "1"}, {**base, "z": float("nan")},
+                     {**base, "calibrated": False}):
+            with self.subTest(hand=hand):
+                if hand is not None:
+                    frame["hand_mm"] = hand
+                sample = self.snapshot(frame, physical=True)
+                if hand is not None and hand["calibrated"] is False:
+                    self.assertEqual(sample["status"], "ready")
+                    self.assertIs(sample["control"]["hand_mm"]["calibrated"], False)
+                else:
+                    self.assertEqual(sample["status"], "invalid")
+                    self.assertIsNone(sample["control"])
+
+    def test_raw_hand_without_pose_or_left_trigger_still_reports_tracking_loss_and_estop(self):
+        frame = {**self.raw_jog(), "mode": "hand"}
+        del frame["left"]["trigger"]
+        frame["right"]["tracked"] = False
+        self.assertEqual(self.snapshot(frame, physical=True)["status"], "untracked")
+        frame["right"]["btn_b"] = True
+        sample = self.snapshot(frame, physical=True)
+        self.assertEqual(sample["status"], "ready")
+        self.assertTrue(sample["control"]["estop"])
+        self.assertFalse(sample["control"]["hand_mm"]["calibrated"])
 
     def test_raw_home_and_stop_button_mapping(self):
         frame = self.raw_jog()
@@ -108,6 +214,114 @@ class MaintenanceFeedTests(unittest.TestCase):
                          ("stale", "quest_sticks", 2200))
         self.assertEqual(result["control"]["timestamp_ms"], self.now - 2200)
 
+    def test_clock_profile_reads_site_file_or_env_and_rejects_invalid_configuration(self):
+        with patch.dict(backend.os.environ, clear=True), patch.object(Path, "read_text") as read:
+            read.side_effect = FileNotFoundError
+            self.assertEqual(backend.quest_clock_lead_ms(), 0)
+            read.side_effect = None
+            read.return_value = " 475\n"
+            self.assertEqual(backend.quest_clock_lead_ms(), 475)
+            read.return_value = "unmeasured"
+            with self.assertRaises(ValueError):
+                backend.quest_clock_lead_ms()
+            read.reset_mock()
+            for value in ("0", "800", "1000", "2000"):
+                with patch.dict(backend.os.environ, QUEST_CLOCK_LEAD_MS=value):
+                    self.assertEqual(backend.quest_clock_lead_ms(), int(value))
+            for bad in ("", "-1", "2001", "500.0", "unknown"):
+                with self.subTest(bad=bad), patch.dict(backend.os.environ, QUEST_CLOCK_LEAD_MS=bad):
+                    with self.assertRaises(ValueError):
+                        backend.quest_clock_lead_ms()
+            read.assert_not_called()
+
+    @patch.object(backend, "QUEST_CLOCK_LEAD_MS", 800)
+    def test_clock_profile_accepts_only_raw_within_configured_lead_and_never_waits(self):
+        frame = self.raw_jog()
+        frame["left"]["btn_y"] = True
+        for physical in (False, True):
+            for lead_ms in (500, 800, 801, 1000):
+                with self.subTest(physical=physical, lead=lead_ms), patch.object(backend, "sleep") as wait:
+                    frame["timestamp_ms"] = self.now + lead_ms
+                    result = self.snapshot(frame, physical=physical)
+                    self.assertEqual(result["clock_allowance_ms"], 800)
+                    self.assertEqual(result["sender_timestamp_ms"], frame["timestamp_ms"])
+                    self.assertEqual(result["sender_lead_ms"], lead_ms)
+                    if lead_ms <= 800:
+                        self.assertEqual(result["status"], "ready")
+                        self.assertEqual(result["control"]["timestamp_ms"], frame["timestamp_ms"] - 800)
+                        self.assertEqual(result["control"]["seq"], frame["seq"])
+                        self.assertEqual(result["age_ms"], 800 - lead_ms)
+                        self.assertTrue(result["quest_y"])
+                    else:
+                        self.assertEqual(result["status"], "clock_ahead")
+                        self.assertEqual(result["clock_lead_ms"], lead_ms)
+                        self.assertIsNone(result["control"])
+                        self.assertNotIn("quest_y", result)
+                    wait.assert_not_called()
+        legacy = {**self.control, "timestamp_ms": self.now + 500}
+        self.assertEqual(self.snapshot(legacy, physical=True)["status"], "invalid")
+        self.assertEqual(self.snapshot(self.control, physical=True)["control"], self.control)
+
+    @patch.object(backend, "QUEST_CLOCK_LEAD_MS", 1000)
+    def test_site_profile_handles_835_ms_lead_without_moving_the_deadline(self):
+        frame = self.raw_jog()
+        frame["left"]["btn_y"] = True
+        frame["timestamp_ms"] = self.now + 835
+        # The same Firebase value crosses the old 800-ms threshold between reads.
+        for elapsed, status in ((0, "ready"), (36, "ready"), (734, "ready"), (735, "stale")):
+            with self.subTest(elapsed=elapsed):
+                backend.time_ns.return_value = (self.now + elapsed) * 1_000_000
+                result = self.snapshot(frame, physical=True)
+                self.assertEqual(result["status"], status)
+                self.assertEqual(result["clock_allowance_ms"], 1000)
+                self.assertEqual(result["sender_lead_ms"], 835 - elapsed)
+                self.assertEqual(result["sender_timestamp_ms"], self.now + 835)
+                self.assertEqual(result["control"]["seq"], frame["seq"])
+                self.assertEqual(result["control"]["timestamp_ms"], self.now - 165)
+                self.assertEqual(result["age_ms"], 165 + elapsed)
+                self.assertEqual("quest_y" in result, status == "ready")
+
+        backend.time_ns.return_value = self.now * 1_000_000
+        for lead, expected in ((1000, "ready"), (1001, "clock_ahead")):
+            with self.subTest(lead=lead):
+                frame["timestamp_ms"] = self.now + lead
+                result = self.snapshot(frame, physical=True)
+                self.assertEqual(result["status"], expected)
+                if expected == "ready":
+                    self.assertEqual(result["control"]["timestamp_ms"], self.now)
+                    self.assertEqual(result["age_ms"], 0)
+                else:
+                    self.assertEqual(result["clock_lead_ms"], lead)
+                    self.assertIsNone(result["control"])
+                    self.assertNotIn("quest_y", result)
+
+    @patch.object(backend, "QUEST_CLOCK_LEAD_MS", 800)
+    def test_repeated_frame_expires_from_corrected_capture_time(self):
+        frame = {**self.raw_jog(), "timestamp_ms": self.now + 500}
+        frame["left"]["btn_y"] = True
+        for elapsed, expected_status in ((0, "ready"), (599, "ready"), (600, "stale"), (3000, "stale")):
+            with self.subTest(elapsed=elapsed):
+                backend.time_ns.return_value = (self.now + elapsed) * 1_000_000
+                result = self.snapshot(frame, physical=True)
+                self.assertEqual(result["status"], expected_status)
+                self.assertEqual(result["control"]["timestamp_ms"], self.now - 300)
+                self.assertEqual(result["age_ms"], 300 + elapsed)
+                self.assertEqual(result["sender_lead_ms"], 500 - elapsed)
+                self.assertEqual("quest_y" in result, expected_status == "ready")
+
+    @patch.object(backend, "QUEST_CLOCK_LEAD_MS", 800)
+    def test_safety_observations_use_corrected_time_and_expire_at_same_boundary(self):
+        frame = {**self.raw_jog(), "timestamp_ms": self.now + 500}
+        frame["right"]["tracked"] = False
+        untracked = self.snapshot(frame, physical=True)
+        self.assertEqual(untracked["status"], "untracked")
+        self.assertEqual(backend.quest_stop_observation(untracked)[0], self.now - 300)
+        frame["right"]["btn_b"] = True
+        stop = self.snapshot(frame, physical=True)
+        self.assertEqual(backend.quest_stop_observation(stop)[0], self.now - 300)
+        backend.time_ns.return_value = (self.now + 600) * 1_000_000
+        self.assertIsNone(backend.quest_stop_observation(self.snapshot(frame, physical=True)))
+
     def test_raw_frame_slightly_ahead_waits_until_it_meets_original_clock_limit(self):
         frame = {**self.raw_jog(), "timestamp_ms": self.now + 261}
         for physical in (False, True):
@@ -135,6 +349,8 @@ class MaintenanceFeedTests(unittest.TestCase):
                         result = self.snapshot(frame, physical=physical)
                     self.assertEqual(hold.call_count, 1 if lead_ms == 261 else 0)
                     self.assertEqual(result["status"], "clock_ahead")
+                    self.assertEqual(result["clock_lead_ms"], lead_ms)
+                    self.assertEqual(result["seq"], frame["seq"])
                     self.assertEqual(result["input_format"], "quest_sticks")
                     self.assertIsNone(result["control"])
 

@@ -11,7 +11,8 @@ import backend
 
 
 class FakeMaintenance:
-    def __init__(self, robot, read_remote, *, source, home_pose, headset_owned):
+    def __init__(self, robot, read_remote, *, source, home_pose, headset_owned,
+                 capture_lower_bound=False):
         self.source = source
         self.headset_owned = headset_owned
         self.ending = Event()

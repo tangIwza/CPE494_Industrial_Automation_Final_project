@@ -1,25 +1,18 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent } from 'react';
 import { Cloud, Crosshair, Gamepad2, Hand, Home, Octagon, RotateCcw } from 'lucide-react';
-import { useMaintenanceHardware, type QuestFeedStatus } from './useMaintenanceHardware';
+import { firebaseHandFeedback, useMaintenanceHardware } from './useMaintenanceHardware';
+import { feedLabels, handCoordinates, initialFeed, presentQuestFeed, readQuestFeed } from './maintenanceFeed';
 import {
-  AXES, LOCAL_SPEEDS, QUEST_LIMITS, acceptQuestCommand, createQuestSimulation, haltQuestSimulation, jogProfile,
-  questSampleAge, resetQuestEstop, stepQuestSimulation, type Axes, type QuestCommand,
+  AXES, HAND_WORKSPACE, LOCAL_SPEEDS, QUEST_HAND_XYZ_SPEED, QUEST_LIMITS, acceptQuestCommand, createQuestSimulation, haltQuestSimulation, insideHandWorkspace, jogProfile,
+  resetQuestEstop, stepQuestSimulation, type Axes, type QuestCommand,
 } from './questSimulation';
 
 type Source = 'local' | 'firebase';
 type Simulation = ReturnType<typeof createQuestSimulation>;
-type Feed = { status: QuestFeedStatus; control: QuestCommand | null; age_ms: number | null; max_age_ms?: number; input_format?: 'quest_sticks'; quest_y?: boolean };
-const feedLabels: Record<QuestFeedStatus, string> = {
-  loading: 'กำลังอ่าน Firebase', ready: 'รับคำสั่งแล้ว', empty: 'รอคำสั่งแรก', stale: 'คำสั่งหมดอายุ',
-  unavailable: 'อ่าน Firebase ไม่สำเร็จ', unconfigured: 'ยังไม่ได้ตั้งค่า Firebase URL', invalid: 'คำสั่งผิดรูปแบบ',
-  untracked: 'Quest ติดตามจอยไม่ครบทั้งสองข้าง',
-  clock_ahead: 'เวลาที่ Quest ส่งมาเร็วกว่านาฬิกาสถานี · ซิงก์เวลาบนแว่นกับคอมสถานี',
-};
 const motionLabels: Record<Simulation['status'], string> = {
   idle: 'หยุดอยู่', jog: 'กำลัง Jog', hand: 'กำลังตามมือ', uncalibrated: 'รอปรับเทียบมือ',
-  home: 'กำลังกลับ Home', estop: 'หยุดฉุกเฉิน', stale: 'หยุดรอคำสั่งใหม่',
+  home: 'กำลังกลับ Home', estop: 'หยุดฉุกเฉิน', stale: 'หยุดรอคำสั่งใหม่', outside: 'พักการตามมือ · นอกขอบเขต Hand',
 };
-const initialFeed: Feed = { status: 'loading', control: null, age_ms: null };
 const neutral: Axes = { x: 0, y: 0, z: 0, r: 0 };
 const initialCommand: QuestCommand = {
   seq: 0, timestamp_ms: 0, mode: 'jog', clutch: false, estop: false, home: false, suction: false,
@@ -31,7 +24,8 @@ const choice = (selected: boolean) => selected ? 'border-blue-900 bg-blue-900 te
 const axisNames: Record<keyof Axes, string> = { x: 'ซ้าย / ขวา', y: 'หลัง / หน้า', z: 'ล่าง / บน', r: 'หมุนหัว' };
 
 function readView(sim: Simulation) {
-  return { pose: { ...sim.pose }, status: sim.status, clutch: sim.clutch, suction: sim.suction, estopped: sim.estopped };
+  return { pose: { ...sim.pose }, status: sim.status, clutch: sim.clutch, suction: sim.suction, estopped: sim.estopped,
+    handOffset: sim.handOffset, handRobotOrigin: sim.handRobotOrigin };
 }
 
 type JogControls = {
@@ -40,8 +34,8 @@ type JogControls = {
   toggle: (axes: Axes) => void;
 };
 
-function JogPad({ axes, disabled, active, toggle, start, move, cancel }: JogControls & {
-  axes: Axes; start: (axes: Axes) => boolean; move: (axes: Axes) => void; cancel: () => void;
+function JogPad({ axes, available, disabled, active, toggle, start, move, cancel }: JogControls & {
+  axes: Axes; available: boolean; start: (axes: Axes) => boolean; move: (axes: Axes) => void; cancel: () => void;
 }) {
   const drag = useRef<{ id: number; x: number; y: number; moved: boolean; ownsPad: boolean; tapToStop: boolean } | null>(null);
   const handledPointer = useRef(false);
@@ -99,8 +93,8 @@ function JogPad({ axes, disabled, active, toggle, start, move, cancel }: JogCont
       <span className="absolute inset-x-0 top-1/2 border-t border-slate-300" /><span className="absolute inset-y-0 left-1/2 border-l border-slate-300" />
       <span className="absolute left-1/2 top-1 -translate-x-1/2 text-[10px] font-semibold text-slate-500">+Y</span>
       <span className="absolute right-1 top-1/2 -translate-y-1/2 text-[10px] font-semibold text-slate-500">+X</span>
-      <span className="absolute h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-blue-700 shadow"
-        style={{ left: `${50 + axes.x * 43}%`, top: `${50 - axes.y * 43}%` }} />
+      {available && <span className="absolute h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-blue-700 shadow"
+        style={{ left: `${50 + axes.x * 43}%`, top: `${50 - axes.y * 43}%` }} />}
     </button><span className="text-xs text-slate-500">ก้านจอย X / Y</span>
   </div>;
 }
@@ -144,21 +138,29 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
   const real = hardware && useReal;
   const physical = useMaintenanceHardware(real, online, source);
   const { input: sendPhysical, disarm: disarmPhysical } = physical;
-  const [sims] = useState(() => ({ local: createQuestSimulation(), firebase: createQuestSimulation() }));
+  const [sims] = useState(() => ({ local: createQuestSimulation(), firebase: createQuestSimulation(Date.now(), 'firebase') }));
   const sim = sims[source];
   const [view, setView] = useState(() => readView(sim));
   const [local, setLocal] = useState(initialCommand);
   const draft = useRef(initialCommand);
-  const [feed, setFeed] = useState<Feed>(initialFeed);
+  const [feed, setFeed] = useState(initialFeed);
   const [feedReceived, setFeedReceived] = useState(0);
   const isLocal = source === 'local';
-  const command = isLocal ? local : feed.control;
-  const mode = command?.mode;
+  const feedAge = feed.age_ms === null ? null : feed.age_ms + Math.max(0, performance.now() - feedReceived);
+  const displayedStatus = feed.status === 'ready' && feedAge !== null && feedAge >= (feed.max_age_ms ?? 0) ? 'stale' : feed.status;
+  const command = isLocal ? local : displayedStatus === 'ready' ? feed.control : null;
+  const mode = isLocal ? local.mode : feed.panel?.mode;
   const hand = mode === 'hand';
   const values = (hand ? command?.hand_mm : command?.jog) ?? neutral;
   const jogSpeed = jogProfile(command?.jog ?? neutral).speedPct;
-  const rawJog = !isLocal && feed.input_format === 'quest_sticks' && mode === 'jog';
-  const homeRequested = !!command?.home && (!rawJog || command.clutch);
+  const rawQuest = !isLocal && feed.panel?.raw === true;
+  const rawJog = rawQuest && mode === 'jog';
+  const firebaseHand = !isLocal && hand;
+  const rawHand = rawQuest && hand;
+  const gateLabel = firebaseHand ? 'clutch' : 'Grip';
+  const currentGate = physical.state?.active && (!firebaseHand || (physical.state.source === 'firebase' && physical.state.accepted_mode === 'hand'))
+    ? physical.state.accepted_clutch : null;
+  const homeRequested = !!command?.home && (!rawQuest || command.clutch);
   const requestedJogSpeed = command && (rawJog || command.clutch) && !command.estop && !homeRequested ? jogSpeed : 0;
   const centeringJog = physical.state?.centering_jog === true && ['ready', 'releasing'].includes(physical.state.phase);
   const hardwareReady = online && physical.armed && physical.state?.active === true &&
@@ -272,36 +274,29 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
       try {
         const res = await fetch('/api/maintenance/control' + (real ? '?physical=true' : ''), { cache: 'no-store', signal: controller.signal });
         if (!res.ok) throw new Error();
-        const data: Feed = await res.json();
+        const data: unknown = await res.json();
         if (!mounted || document.hidden || controller.signal.aborted) return;
-        if (!data || !Object.keys(feedLabels).includes(data.status)) throw new SyntaxError('Invalid Quest status');
-        if (data.status === 'ready' && (!data.control || !Number.isFinite(data.age_ms) ||
-            typeof data.max_age_ms !== 'number' || !Number.isFinite(data.max_age_ms) || data.max_age_ms <= 0)) throw new SyntaxError('Invalid Quest sample');
         const now = Date.now();
-        const age = data.age_ms === null || !data.control ? null : questSampleAge(data.age_ms, data.control.timestamp_ms, now);
-        const remaining = (data.max_age_ms ?? 0) - (age ?? 0);
-        const ready = data.status === 'ready' && remaining > 0;
-        const status = !ready && data.status === 'ready' ? 'stale' : data.status;
-        if (!real && ready && data.control && age !== null) {
-          acceptQuestCommand(sim, data.control, now, age, data.input_format);
+        const current = readQuestFeed(data, now);
+        if (!real && current.control && current.age_ms !== null) {
+          acceptQuestCommand(sim, current.control, now, current.age_ms, current.input_format, current.quest_y);
         } else {
           haltQuestSimulation(sim);
         }
         if (!real) setView(readView(sim));
         window.clearTimeout(expiryTimer);
-        const current: Feed = { ...data, status, age_ms: age };
-        setFeed(current); setFeedReceived(performance.now());
-        if (ready) {
+        setFeed(previous => presentQuestFeed(previous, current)); setFeedReceived(performance.now());
+        if (current.control && current.max_age_ms !== undefined && current.age_ms !== null) {
           expiryTimer = window.setTimeout(() => {
-            setFeed(previous => previous === current ? { ...previous, status: 'stale' } : previous);
-          }, remaining);
+            setFeed(previous => previous.control === current.control ? { ...previous, status: 'stale', control: null } : previous);
+          }, current.max_age_ms - current.age_ms);
         }
       } catch (error) {
         if (!mounted || document.hidden) return;
         haltQuestSimulation(sim);
         if (!real) setView(readView(sim));
         const status = error instanceof SyntaxError ? 'invalid' : 'unavailable';
-        setFeed({ status, control: null, age_ms: null });
+        setFeed(previous => presentQuestFeed(previous, { status, control: null, age_ms: null }));
       } finally {
         window.clearTimeout(timeout); request = null;
         if (mounted && !document.hidden) timer = window.setTimeout(poll, 250);
@@ -309,7 +304,13 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
     }
     function visibility() {
       window.clearTimeout(timer);
-      if (document.hidden) { request?.abort(); haltQuestSimulation(sim); }
+      if (document.hidden) {
+        request?.abort();
+        window.clearTimeout(expiryTimer);
+        haltQuestSimulation(sim);
+        if (!real) setView(readView(sim));
+        setFeed(previous => presentQuestFeed(previous, initialFeed));
+      }
       else void poll();
     }
     void poll();
@@ -329,7 +330,7 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
   function selectTarget(next: boolean) {
     if (real === next) return;
     releaseGrip(); disarmPhysical('', 'navigation'); neutralLocal(); haltQuestSimulation(sim);
-    setFeed(initialFeed); setUseReal(next);
+    setFeed(previous => presentQuestFeed(previous, initialFeed)); setUseReal(next);
   }
   function startHardware() {
     neutralLocal(physical.state?.suction === true);
@@ -348,7 +349,7 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
     }
     haltQuestSimulation(sim);
     setView(readView(sims[next]));
-    setFeed(initialFeed);
+    setFeed(previous => presentQuestFeed(previous, initialFeed));
     setSource(next);
   }
   function resetStop() {
@@ -356,8 +357,6 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
     resetQuestEstop(sim);
     setView(readView(sim));
   }
-  const feedAge = feed.age_ms === null ? null : feed.age_ms + Math.max(0, performance.now() - feedReceived);
-  const displayedStatus = feed.status === 'ready' && feedAge !== null && feedAge >= (feed.max_age_ms ?? 0) ? 'stale' : feed.status;
   const jogSpeedLabel = isLocal ? 'ความเร็ว Jog ที่สั่ง' : 'ความเร็ว Jog จากจอย Quest';
   const stationFree = stationPhase === 'stopped' || stationPhase === 'fault';
   const lastSession = !!physical.state?.source && !physical.state.active && !physical.arming && !physical.armed;
@@ -366,6 +365,15 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
   const valveStatus = <span>{lastSession ? 'พัลส์หัวดูดที่ MG400 ยืนยันในเซสชันก่อน' : 'พัลส์หัวดูดล่าสุดที่ MG400 ยืนยัน'} <b>{valvePulse}</b></span>;
   const canArm = !physical.arming && !physical.armed;
   const questActive = physical.state?.active && physical.state.owner === 'quest';
+  const firebaseHardware = physical.state?.active && physical.state.source === 'firebase' ? physical.state : null;
+  const handOffset = real ? firebaseHardware?.hand_offset : view.handOffset;
+  const measuredOrigin = firebaseHardware?.hand_robot_origin;
+  const handRobotOrigin = real ? measuredOrigin && { x: measuredOrigin[0], y: measuredOrigin[1], z: measuredOrigin[2] } : view.handRobotOrigin;
+  const robotPose = physical.state?.pose;
+  const handPose = real ? (robotPose ? { x: robotPose[0], y: robotPose[1], z: robotPose[2] } : null) : view.pose;
+  const handFeedback = real && firebaseHand ? firebaseHandFeedback(physical.state, displayedStatus, command, rawQuest) : null;
+  const handWorkspace = (real && physical.state?.hand_workspace) || HAND_WORKSPACE;
+  const handSpeed = real ? physical.state?.quest_hand_speed_pct ?? QUEST_HAND_XYZ_SPEED : QUEST_HAND_XYZ_SPEED;
   const questStatus = questActive ? physical.state?.message || 'เปิดเซสชันแล้ว' :
     physical.state?.quest_message || (physical.state?.active ? 'MG400 อยู่ในการควบคุมจากหน้าเว็บ' : 'รอสัญญาณเข้า Maintenance จากจอย Quest');
   const settingsDisabled = disabled && !(real && isLocal && canArm && !physical.armed);
@@ -388,9 +396,12 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
             : ['8013', '5174'].includes(location.port) && <a className="p-2 text-sm font-semibold text-blue-800 underline" href={`${location.protocol}//${location.hostname}:8014/#maintenance`}>เปิดสถานี MG400 จริง</a>}
         </div>
       </div>
-      {!real && !isLocal && <p className="mt-4 text-sm text-slate-700">หากต้องการทดสอบเฉพาะหุ่นจำลอง ให้ตั้ง Y ซ้ายเป็นปิด เพราะสถานี MG400 รับค่า Y จากแว่นผ่าน Firebase โดยตรง</p>}
+      {!real && rawQuest && <p className="mt-4 text-sm text-slate-700">{hand
+        ? 'หากต้องการทดสอบ Hand เฉพาะหุ่นจำลอง ให้ปิด backend ของสถานีจริงก่อนเปิด Y บนแว่น'
+        : 'หากต้องการทดสอบ Jog เฉพาะหุ่นจำลอง ให้ตั้ง Y ซ้ายเป็นปิด เพราะสถานี MG400 รับค่า Y จากแว่นผ่าน Firebase โดยตรง'}</p>}
       {real && !isLocal && <div className="mt-4 space-y-2 border-t border-amber-100 pt-4">
-        <p className="text-sm text-slate-700">เมื่อออเดอร์ล่าสุดเป็น <b>finish</b> และคิวว่าง วางก้านทั้งสองตรงกลาง ปล่อย Grip กับไก แล้วกด <b>Y บนจอยซ้าย</b> เพื่อเปิด Maintenance กดอีกครั้งเพื่อออก</p>
+        <p className="text-sm text-slate-700">เมื่อออเดอร์ล่าสุดเป็น <b>finish</b> และคิวว่าง {rawHand ? 'กด Y บนจอยซ้ายเพื่อเปิด Maintenance เมื่อแว่นส่งโหมด Hand ให้ขยับมือขวาจากจุดเริ่มเพื่อเลื่อนแขน' :
+          <>วางก้านทั้งสองตรงกลาง {firebaseHand ? 'ปิด clutch และปล่อยคำสั่งดูด' : 'ปล่อย Grip ซ้ายและไกขวา'} แล้วกด <b>Y บนจอยซ้าย</b> เพื่อเปิด Maintenance</>} กด Y อีกครั้งเพื่อออก</p>
         <p className="text-sm font-semibold text-slate-700" role="status">{questActive && 'Quest ควบคุม MG400 · '}{physical.message || questStatus}</p>
         {questActive && <button type="button" className={`${button} border-red-300 bg-red-50 text-red-700`} onClick={() => void physical.stopQuest()}><Octagon size={16} /> หยุดการควบคุมจาก Quest</button>}
       </div>}
@@ -410,26 +421,34 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
     </section>
     {!isLocal && <section className={card} aria-label="สถานะ Firebase">
       <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="font-bold">สัญญาณจาก Quest</h2><code className="text-xs text-slate-500">/maintenance/control.json</code></div>
-        <p role="status" className="text-sm font-semibold">{feedLabels[displayedStatus]}</p></div>
-      <div className="mt-3 flex flex-wrap gap-x-6 gap-y-1 text-sm text-slate-600"><span>seq <b>{feed.control?.seq ?? '—'}</b></span><span>อายุคำสั่ง <b>{feedAge === null ? '—' : `${(feedAge / 1000).toFixed(1)} s`}</b></span>
-        {real && feed.input_format === 'quest_sticks' && <span>คำขอ Maintenance จาก Y ซ้าย <b>{displayedStatus === 'ready' && typeof feed.quest_y === 'boolean' ? (feed.quest_y ? 'เปิด (true)' : 'ปิด (false)') : '—'}</b></span>}
-        {feed.control && <><span>Grip <b>{feed.control.clutch ? 'กำอยู่' : 'ปล่อย'}</b></span>
-          {rawJog ? <span>ไกขวาจาก Quest <b>{feed.control.suction ? 'กด' : 'ปล่อย'}</b></span>
-            : <span>คำขอหัวดูดจาก Quest <b>{feed.control.suction ? 'ดูด' : 'ปล่อย'}</b></span>}
-          <span>Home <b>{feed.control.home ? 'เปิด' : 'ปิด'}</b></span><span>E-stop <b>{feed.control.estop ? 'เปิด' : 'ปิด'}</b></span></>}</div>
-      {real && <div className="mt-3 space-y-1 text-sm text-slate-700">
-        {valveStatus}
-        {displayedStatus === 'stale' && <p>สถานีรอข้อมูลจอยสดจากแว่น</p>}
-      </div>}
-      {feed.input_format === 'quest_sticks' && <div className="mt-4 border-t border-slate-200 pt-3">
-        <h3 className="text-sm font-semibold">ผังจอย Quest · Jog</h3>
+        <p role="status" className="text-sm font-semibold">{feedLabels[displayedStatus]}{!command && mode && ` · โหมดล่าสุด ${hand ? 'Hand' : 'Jog'}`}</p></div>
+      <div className="mt-3 flex flex-wrap gap-x-6 gap-y-1 text-sm text-slate-600"><span>seq <b>{feed.control?.seq ?? feed.seq ?? '—'}</b></span>
+        {displayedStatus === 'clock_ahead' && typeof feed.clock_lead_ms === 'number' && Number.isFinite(feed.clock_lead_ms)
+          ? <span>เวลาจอยนำหน้าสถานี <b>{feed.clock_lead_ms > 0 ? '+' : ''}{feed.clock_lead_ms} ms</b></span>
+          : <span>อายุคำสั่ง <b>{feedAge === null ? '—' : `${(feedAge / 1000).toFixed(1)} s`}</b></span>}
+        {rawQuest && <span>ค่าชดเชยเวลาจอยที่สถานี <b>{Number.isFinite(feed.clock_allowance_ms) ? `${feed.clock_allowance_ms} ms` : '—'}</b></span>}
+        {rawQuest && <span>คำขอ Maintenance จาก Y ซ้าย <b>{displayedStatus === 'ready' && typeof feed.quest_y === 'boolean' ? (feed.quest_y ? 'เปิด (true)' : 'ปิด (false)') : '—'}</b></span>}
+        {mode && <>{rawHand ? <span>โหมดจาก Firebase <b>{command ? 'Hand' : '—'}</b></span> :
+          <span>{gateLabel}{firebaseHand && ' จาก Firebase'} <b>{!command ? '—' : firebaseHand ? String(command.clutch) : command.clutch ? 'กำอยู่' : 'ปล่อย'}</b></span>}
+          {rawQuest ? <span>ไกขวาจาก Quest <b>{!command ? '—' : command.suction ? 'กด' : 'ปล่อย'}</b></span>
+            : <span>คำขอหัวดูดจาก Quest <b>{!command ? '—' : command.suction ? 'ดูด' : 'ปล่อย'}</b></span>}
+          <span>Home <b>{!command ? '—' : command.home ? 'เปิด' : 'ปิด'}</b></span><span>E-stop <b>{!command ? '—' : command.estop ? 'เปิด' : 'ปิด'}</b></span></>}</div>
+      {real && <div className="mt-3 text-sm text-slate-700">{valveStatus}</div>}
+      {rawQuest && mode && <div className="mt-4 border-t border-slate-200 pt-3">
+        <h3 className="text-sm font-semibold">ผังจอย Quest · โหมด {hand ? 'Hand' : 'Jog'} จากแว่น</h3>
         <dl className="mt-2 grid gap-x-6 gap-y-2 text-sm text-slate-700 sm:grid-cols-2">
-          <div><dt className="font-semibold">ก้านซ้าย</dt><dd>ขวา / ซ้าย → +X / −X · หน้า / หลัง → +Y / −Y</dd></div>
-          <div><dt className="font-semibold">ก้านขวา</dt><dd>หน้า / หลัง → ยก / ลด Z · ขวา / ซ้าย → +R / −R</dd></div>
-          <div><dt className="font-semibold">การ Jog</dt><dd>ดันก้านเพื่อขยับ คืนก้านทั้งสองตรงกลางเพื่อหยุด</dd></div>
+          {hand ? <>
+            <div><dt className="font-semibold">ตำแหน่งมือขวา</dt><dd>เมื่อเข้า Hand ระบบจำพิกัดแขนและค่า hand_mm แรกที่ปรับเทียบแล้ว แกน X, Y และ Z ของมือตรงกับแกนชื่อเดียวกันของแขน</dd></div>
+            <div><dt className="font-semibold">สลับ Hand / Jog</dt><dd>เมื่อแว่นส่ง mode = hand ให้ขยับมือขวาจากจุดเริ่มเพื่อเลื่อน XYZ เมื่อแว่นส่ง mode = jog แขนกลับไปรับคำสั่งจากก้านจอย</dd></div>
+            <div><dt className="font-semibold">ก้านขวา</dt><dd>ดันขวาเพื่อหมุน +R ดันซ้ายเพื่อหมุน −R คืนก้านตรงกลางเพื่อหยุดหมุน</dd></div>
+          </> : <>
+            <div><dt className="font-semibold">ก้านซ้าย</dt><dd>ขวา / ซ้าย → +X / −X · หน้า / หลัง → +Y / −Y</dd></div>
+            <div><dt className="font-semibold">ก้านขวา</dt><dd>หน้า / หลัง → ยก / ลด Z · ขวา / ซ้าย → +R / −R</dd></div>
+            <div><dt className="font-semibold">การ Jog</dt><dd>ดันก้านเพื่อขยับ คืนก้านทั้งสองตรงกลางเพื่อหยุด</dd></div>
+          </>}
           <div><dt className="font-semibold">Trigger ขวา</dt><dd>กดไกเพื่อดูด (DO9) ถือไกไว้ขณะจับชิ้นงาน ปล่อยไกเพื่อวาง (DO10)</dd></div>
-          <div><dt className="font-semibold">X ซ้าย</dt><dd>กดขณะกำ Grip ซ้ายเพื่อกลับ {real ? 'Home ที่ P13' : 'จุดกำเนิดของตัวจำลอง'}</dd></div>
-          <div><dt className="font-semibold">B ขวา</dt><dd>ส่ง E-stop ผ่านเครือข่าย กดได้แม้ปล่อย Grip</dd></div>
+          <div><dt className="font-semibold">X ซ้าย</dt><dd>{hand ? 'กดขณะกดไกซ้ายค้างเพื่อกลับ' : 'กดขณะกำ Grip ซ้ายเพื่อกลับ'} {real ? 'Home ที่ P13' : 'จุดกำเนิดของตัวจำลอง'}</dd></div>
+          <div><dt className="font-semibold">B ขวา</dt><dd>ส่ง E-stop ผ่านเครือข่าย{!hand && ' กดได้แม้ปล่อย Grip'}</dd></div>
         </dl>
       </div>}
     </section>}
@@ -441,14 +460,46 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
               onClick={() => { releaseGrip(); sendLocal({ mode: m, clutch: false, home: false, jog: neutral, hand_mm: { ...neutral, calibrated: false } }); }}>{m === 'jog' ? 'Jog' : 'Hand'}</button>)}</div></fieldset>
           {mode === 'jog' && !homeRequested ? <div>
             <span className="block text-xs font-bold text-slate-600">{jogSpeedLabel}</span>
-            <output aria-label={jogSpeedLabel} className="font-mono text-2xl font-bold tabular-nums">{isLocal || displayedStatus === 'ready' ? requestedJogSpeed : 0}%</output>
+            <output aria-label={jogSpeedLabel} className="font-mono text-2xl font-bold tabular-nums">{command ? `${requestedJogSpeed}%` : '—'}</output>
             <p className="text-xs text-slate-600">เอียง 0.10 ถึง 1.00 เพื่อปรับจาก 20% ถึง 80%</p>
-          </div> : <fieldset><legend className="mb-2 text-xs font-bold text-slate-600">{homeRequested ? 'ความเร็ว Home' : 'ความเร็ว Hand / Home'}</legend><div className="flex gap-1">
+          </div> : rawHand ? <dl className="flex flex-wrap gap-x-5 text-sm">
+            <div><dt className="text-xs font-bold text-slate-600">ความเร็ว Hand XYZ</dt>
+              <dd><output aria-label="ความเร็ว Hand XYZ" className="font-mono">{command ? `${handSpeed}%` : '—'}</output></dd></div>
+            <div><dt className="text-xs font-bold text-slate-600">ความเร็ว Home</dt>
+              <dd><output aria-label="ความเร็ว Home" className="font-mono">{command ? `${command.speed_pct}%` : '—'}</output></dd></div>
+          </dl> : <fieldset><legend className="mb-2 text-xs font-bold text-slate-600">{homeRequested ? 'ความเร็ว Home' : 'ความเร็ว Hand / Home'}</legend><div className="flex gap-1">
             {isLocal ? LOCAL_SPEEDS.map(speed => <button type="button" key={speed} disabled={settingsDisabled} aria-pressed={command?.speed_pct === speed} className={`${button} ${choice(command?.speed_pct === speed)}`}
               onClick={() => sendLocal({ speed_pct: speed })}>{speed}%</button>) : <output className="font-mono">{command ? `${command.speed_pct}%` : '—'}</output>}</div></fieldset>}
         </div>
-        {mode && <div className={`grid items-center gap-4 rounded-xl border border-slate-200 p-3 ${hand ? '' : 'sm:grid-cols-[auto_minmax(0,1fr)]'}`}>
-          {!hand && <JogPad axes={values} disabled={disabled || !!local.home} active={selection.current === 'pad'}
+        {firebaseHand && <div className="rounded-xl border border-slate-200 p-3">
+          <h3 className="text-sm font-semibold">ระยะมือจากจุดเริ่ม Hand</h3>
+          {handFeedback && <div className="mt-2 border-l-2 border-amber-400 bg-amber-50 px-3 py-2 text-sm">
+            <p role="status"><strong>MG400 จริง</strong> · {handFeedback.message}</p>
+            <p className="mt-1 text-xs text-slate-700">
+              เป้าหมาย XYZ จากมือ (มม.) <span className="font-mono tabular-nums">{handCoordinates(handFeedback.target)}</span>
+              {handFeedback.limited.length > 0 && <> · จำกัดแกน {handFeedback.limited.join(', ')} ตามขอบเขต</>}
+            </p>
+          </div>}
+          <p className="mt-1 text-sm">
+            พิกัดแขนเมื่อเริ่มตามมือ (มม.) <span className="font-mono tabular-nums">{handCoordinates(displayedStatus === 'ready' ? handRobotOrigin : null)}</span>
+          </p>
+          <p className="mt-1 text-xs text-slate-600">เป้าหมาย XYZ เท่ากับพิกัดแขนเมื่อเริ่ม Hand บวกระยะมือ หากขาดการปรับเทียบ ระบบจะตั้งจุดเริ่มใหม่เมื่อได้ค่ามือที่พร้อมอีกครั้ง</p>
+          <dl className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {(['x', 'y', 'z'] as const).map(axis => <div key={axis} className="rounded-lg bg-slate-50 p-2">
+              <dt className="text-xs text-slate-600">{axis.toUpperCase()} (mm)</dt>
+              <dd className="font-mono tabular-nums">{displayedStatus === 'ready' && handOffset ? handOffset[axis].toFixed(1) : '—'}</dd>
+              <dd className="text-xs text-slate-600">hand_mm.{axis} {command?.hand_mm.calibrated ? command.hand_mm[axis].toFixed(1) : '—'}</dd>
+            </div>)}
+            <div className="rounded-lg bg-slate-50 p-2"><dt className="text-xs text-slate-600">{rawQuest ? 'ก้านขวา · R' : 'hand_mm.r (°)'}</dt>
+              <dd className="font-mono tabular-nums">{command ? (rawQuest ? command.jog.r : command.hand_mm.r).toFixed(2) : '—'}</dd></div>
+          </dl>
+          <p className="mt-2 text-xs text-slate-600">ขอบเขตแขน (มม.) {(['x', 'y', 'z'] as const).map(axis => `${axis.toUpperCase()} ${handWorkspace[axis].join(' ถึง ')}`).join(' · ')}</p>
+          {!real && <p role="status" className="mt-2 text-sm text-slate-700">{!command ? 'พัก XYZ ระหว่างรอเฟรม Quest ที่พร้อม' :
+            handPose && !insideHandWorkspace(handPose) ? 'ตำแหน่งแขนอยู่นอกขอบเขต Hand ใช้ Jog กลับเข้าขอบเขตแล้วเข้า Hand ใหม่' :
+            !command.hand_mm.calibrated ? 'พักการตามมือ XYZ · รอข้อมูลที่ปรับเทียบแล้วจาก Quest' : motionLabels[view.status]}</p>}
+        </div>}
+        {mode && !firebaseHand && <div className={`grid items-center gap-4 rounded-xl border border-slate-200 p-3 ${hand ? '' : 'sm:grid-cols-[auto_minmax(0,1fr)]'}`}>
+          {!hand && <JogPad axes={values} available={!!command} disabled={disabled || !!local.home} active={selection.current === 'pad'}
             toggle={axes => toggleMotion('pad', { ...axes, z: 0, r: 0 })}
             start={axes => startMotion('pad', axes)} cancel={() => { if (selection.current === 'pad') releaseGrip(); }}
             move={axes => { if (!disabled && !document.hidden && selection.current === 'pad') sendLocal({ jog: axes }); }} />}
@@ -456,9 +507,9 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
             const limit = hand ? QUEST_LIMITS[axis] : 1;
             const label = `${axis.toUpperCase()} · ${axisNames[axis]}`;
             return <label key={axis} className="block"><span className="flex justify-between gap-2 text-xs"><span className="font-semibold">{label}</span>
-              <span className="font-mono text-slate-600">{values[axis].toFixed(hand ? 1 : 2)}{hand ? axis === 'r' ? '°' : ' mm' : ''}</span></span>
+              <span className="font-mono text-slate-600">{command ? values[axis].toFixed(hand ? 1 : 2) : '—'}{hand ? axis === 'r' ? '°' : ' mm' : ''}</span></span>
               <input aria-label={`${hand ? 'Hand' : 'Jog'} ${axis.toUpperCase()}`} type="range" min={-limit} max={limit} step={hand ? 1 : 0.01}
-                disabled={disabled || direct || local.home} className="block w-full touch-none accent-blue-800" value={values[axis]}
+                disabled={disabled || direct || local.home} className={`block w-full touch-none accent-blue-800 ${command ? '' : 'invisible'}`} value={values[axis]}
                 onPointerDown={e => { if (e.isPrimary && e.button === 0) sliderGesture.current = { id: e.pointerId, cancelled: false }; }}
                 onPointerUp={e => { if (sliderGesture.current?.id === e.pointerId && !sliderGesture.current.cancelled) sliderGesture.current = null; }}
                 onPointerCancel={e => { if (sliderGesture.current?.id === e.pointerId) releaseGrip(); }}
@@ -495,7 +546,7 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
             {!real && <button type="button" disabled={view.estopped} className={`${button} border-red-200 bg-red-50 text-red-700`}
               onClick={() => { releaseGrip(); sendLocal({ estop: true, clutch: false, home: false, suction: false }); }}><Octagon size={16} /> E-stop</button>}
           </div></>}
-        {!real && view.estopped && <div className="space-y-2"><p className="text-sm text-red-700">{isLocal ? 'ปลด E-stop ก่อนใช้งานจอยอีกครั้ง' : 'ปล่อย Grip และยกเลิก E-stop ที่จอย Quest ก่อนปลดสถานะในเครื่องจำลอง'}</p>
+        {!real && view.estopped && <div className="space-y-2"><p className="text-sm text-red-700">{isLocal ? 'ปลด E-stop ก่อนใช้งานจอยอีกครั้ง' : `${rawHand ? 'ปล่อยไกซ้าย' : firebaseHand ? 'ส่ง clutch = false' : 'ปล่อย Grip'} และยกเลิก E-stop ที่จอย Quest ก่อนปลดสถานะในเครื่องจำลอง`}</p>
           <button type="button" className={`${button} border-red-200 text-red-700`} disabled={!isLocal && (displayedStatus !== 'ready' || !command || command.estop || command.clutch)} onClick={resetStop}><RotateCcw size={15} /> ปลด E-stop</button></div>}
       </section>
       {real ? <section className={card} aria-label="ตำแหน่งหุ่นจริง">
@@ -505,24 +556,28 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
           {isLocal && <button type="button" className="mt-1 text-blue-800 underline" onClick={() => document.getElementById('maintenance-target')?.scrollIntoView({ block: 'start' })}>ไปที่ปุ่มเริ่มควบคุมหุ่นจริง</button>}
         </div>}
         <div className="mb-3 flex flex-wrap gap-2 text-sm text-slate-600"><span>สถานะ <b>{physical.state?.phase ?? '—'}</b></span>
-          <span>Grip ที่ backend <b>{!physical.state?.active || physical.state.accepted_clutch == null ? '—' : physical.state.accepted_clutch ? 'เปิด' : 'ปิด'}</b></span>
+          {rawHand ? <span>โหมดที่ backend รับ <b>{firebaseHardware?.accepted_mode ?? '—'}</b></span> :
+            <span>{gateLabel} ที่ backend <b>{currentGate == null ? '—' : firebaseHand ? String(currentGate) : currentGate ? 'เปิด' : 'ปิด'}</b></span>}
           {physical.state?.active && physical.state.accepted_mode === 'jog' && physical.state.jog_speed_pct != null &&
             <span>ความเร็ว Jog ที่ backend <b>{physical.state.jog_speed_pct}%</b></span>}
           {isLocal && valveStatus}
-          <span>{lastSession ? 'คำสั่งเคลื่อนที่ในเซสชันล่าสุด' : 'คำสั่งเคลื่อนที่ที่ส่ง'} <b>{physical.state?.moves_sent ?? '—'}</b></span></div>
-        {!isLocal && physical.state?.active && physical.state.message &&
+          <span>{lastSession ? 'คำสั่งเคลื่อนที่ในเซสชันล่าสุด' : firebaseHand ? 'คำสั่งเคลื่อนที่ในเซสชันนี้ (รวมทุกโหมด)' : 'คำสั่งเคลื่อนที่ที่ส่ง'} <b>{physical.state?.moves_sent ?? '—'}</b></span></div>
+        {!isLocal && !handFeedback && physical.state?.active && physical.state.message &&
           (physical.state.phase === 'waiting_feed' || !physical.state.neutral_seen || (!rawJog && !physical.state.accepted_clutch)) &&
           <p className="mb-3 rounded-lg bg-amber-50 p-2 text-sm text-amber-900" role="status">{physical.state.message}</p>}
         <dl className="grid grid-cols-2 gap-2">{AXES.map((axis, i) => <div key={axis} className="rounded-lg bg-amber-50 p-3">
           <dt className="text-xs font-bold text-slate-600">{axis.toUpperCase()} {axis === 'r' ? '°' : 'mm'}</dt>
           <dd className="font-mono text-lg font-semibold">{physical.state?.pose?.[i]?.toFixed(1) ?? '—'}</dd>
         </div>)}</dl>
+        {firebaseHand && firebaseHardware?.last_target && <p className="mt-2 text-sm text-slate-600">
+          พิกัดล่าสุดที่ส่งให้ MG400 ในเซสชันนี้ <span className="font-mono tabular-nums">{AXES.map((axis, i) => `${axis.toUpperCase()} ${firebaseHardware.last_target![i].toFixed(1)}${axis === 'r' ? '°' : ' mm'}`).join(' · ')}</span>
+        </p>}
         <p className="mt-3 text-sm text-slate-600">Home · P13 <b className="font-mono">{physical.state?.home_pose?.map(v => v.toFixed(1)).join(' / ') ?? 'ยังไม่มีพิกัด'}</b></p>
       </section> : <section className={card} aria-label="ตำแหน่งหุ่นจำลอง">
         <h2 className="mb-3 flex items-center gap-2 text-base font-bold"><Crosshair size={18} className="text-blue-700" /> ตำแหน่งหุ่นจำลอง</h2>
         <div className="mb-4 flex flex-wrap gap-2 text-xs font-semibold">
           <span role="status" className={`rounded-full px-2.5 py-1 ${view.estopped ? 'bg-red-100 text-red-800' : 'bg-blue-50 text-blue-800'}`}>{motionLabels[view.status]}</span>
-          <span className="rounded-full bg-slate-100 px-2.5 py-1">Grip {view.clutch ? 'กำอยู่' : 'ปล่อย'}</span>
+          {!rawHand && <span className="rounded-full bg-slate-100 px-2.5 py-1">{gateLabel} {firebaseHand ? String(view.clutch) : view.clutch ? 'กำอยู่' : 'ปล่อย'}</span>}
           <span className={`rounded-full px-2.5 py-1 ${view.suction ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100'}`}>หัวดูดจำลอง {view.suction ? 'ดูด' : 'ปล่อย'}</span>
         </div>
         <Position pose={view.pose} />

@@ -29,11 +29,11 @@ import uvicorn
 
 if __package__:
     from .dobot_api import DASHBOARD_PORT, MOTION_PORT, CoordinateFrameError, HardwareRobot, RobotError, read_feedback_pose
-    from .maintenance_robot import LEASE, QUEST_FUTURE_MS, PhysicalMaintenance
+    from .maintenance_robot import HAND_XYZ_LIMITS, LEASE, QUEST_FUTURE_MS, QUEST_HAND_SPEED_PCT, PhysicalMaintenance
     from .quest_headset import quest_stop_observation, run_quest_supervisor
 else:
     from dobot_api import DASHBOARD_PORT, MOTION_PORT, CoordinateFrameError, HardwareRobot, RobotError, read_feedback_pose
-    from maintenance_robot import LEASE, QUEST_FUTURE_MS, PhysicalMaintenance
+    from maintenance_robot import HAND_XYZ_LIMITS, LEASE, QUEST_FUTURE_MS, QUEST_HAND_SPEED_PCT, PhysicalMaintenance
     from quest_headset import quest_stop_observation, run_quest_supervisor
 
 # MG400 controller on the robot LAN. The web dashboard listens on localhost.
@@ -53,7 +53,24 @@ def firebase_base_url():
     return base.strip().rstrip("/")
 
 
+MAX_QUEST_CLOCK_LEAD_MS = 2000
+
+
+def quest_clock_lead_ms():
+    value = os.getenv("QUEST_CLOCK_LEAD_MS")
+    if value is None:
+        try:
+            value = (ROOT / "data" / "quest_clock_lead_ms.txt").read_text(encoding="utf-8-sig")
+        except FileNotFoundError:
+            return 0
+    value = value.strip()
+    if not value.isascii() or not value.isdecimal() or int(value) > MAX_QUEST_CLOCK_LEAD_MS:
+        raise ValueError(f"QUEST_CLOCK_LEAD_MS must be an integer between 0 and {MAX_QUEST_CLOCK_LEAD_MS}")
+    return int(value)
+
+
 FIREBASE_BASE = firebase_base_url()
+QUEST_CLOCK_LEAD_MS = quest_clock_lead_ms()
 LATEST_URL = FIREBASE_BASE + "/robot_queue/latest.json" if FIREBASE_BASE else ""
 MAINTENANCE_URL = FIREBASE_BASE + "/maintenance/control.json" if FIREBASE_BASE else ""
 MAX_RESPONSE_BYTES = 1024 * 1024
@@ -335,8 +352,13 @@ class Station:
             home = status.get("home") if self.maintenance else self.config["points"].get("P13")
             return {"active": self.maintenance is not None, "phase": status.get("phase", "stopped"),
                     "owner": self.maintenance_owner, "quest_message": self.quest_message,
+                    "clock_allowance_ms": QUEST_CLOCK_LEAD_MS,
+                    "quest_hand_speed_pct": QUEST_HAND_SPEED_PCT,
+                    "hand_workspace": dict(zip(("x", "y", "z"), HAND_XYZ_LIMITS)),
                     "quest_generation": self.quest_generation if self.maintenance_owner == "quest" else None,
                     "source": status.get("source"), "pose": status.get("pose"), "home_pose": home,
+                    "hand_offset": status.get("hand_offset") if self.maintenance else None,
+                    "hand_robot_origin": status.get("hand_robot_origin") if self.maintenance else None,
                     "suction": status.get("suction"), "message": status.get("message") or None,
                     "neutral_seen": status.get("neutral_seen", False), "accepted_mode": status.get("accepted_mode"),
                     "accepted_clutch": status.get("accepted_clutch"),
@@ -519,8 +541,9 @@ class Station:
             if home_pose is None:
                 raise StateConflict("บันทึกพิกัด Home ที่ P13 ก่อนเปิด Maintenance")
             robot = HardwareRobot(self.robot_ip, self.config["conveyor_do"], maintenance=True)
-            session = PhysicalMaintenance(robot, self.quest_sample,
-                                          source=source, home_pose=tuple(home_pose), headset_owned=headset_owned)
+            session = PhysicalMaintenance(robot, self.quest_sample, source=source, home_pose=tuple(home_pose),
+                                          headset_owned=headset_owned,
+                                          capture_lower_bound=headset_owned and QUEST_CLOCK_LEAD_MS > 0)
             token = uuid4().hex
             worker = Thread(target=self._run_maintenance, args=(session,), name="physical-maintenance")
             self.maintenance = session
@@ -961,33 +984,54 @@ def validate_maintenance_control(payload):
     return control
 
 
-def decode_quest_sticks(payload):
-    """Read one raw Touch controller frame into the existing Jog command format."""
-    if payload.get("mode") != "jog":
-        raise ValueError("Raw Quest controllers require Jog mode")
+def decode_quest_controllers(payload):
+    """Map raw Touch inputs into robot axes while retaining the sender's capture time."""
     left, right = payload.get("left"), payload.get("right")
     for hand in (left, right):
-        if not isinstance(hand, dict) or not isinstance(hand.get("stick"), dict):
-            raise ValueError("Expected two Quest controllers with sticks")
-        if type(hand.get("tracked")) is not bool:
+        if not isinstance(hand, dict) or type(hand.get("tracked")) is not bool:
             raise ValueError("Expected controller tracking state")
-    grip, trigger = left.get("grip"), right.get("trigger")
-    for value in (grip, trigger):
-        if type(value) not in (int, float) or not 0 <= value <= 1:
-            raise ValueError("Grip and trigger must be in [0, 1]")
+    mode = payload.get("mode")
+    if mode not in ("hand", "jog"):
+        raise ValueError("Unsupported raw Quest mode")
+    if not isinstance(right.get("stick"), dict) or (mode == "jog" and not isinstance(left.get("stick"), dict)):
+        raise ValueError("Expected Quest stick input")
+    trigger = right.get("trigger")
+    if type(trigger) not in (int, float) or not 0 <= trigger <= 1:
+        raise ValueError("Right trigger must be in [0, 1]")
     home, stop, sender_stop = left.get("btn_x"), right.get("btn_b"), payload.get("estop", False)
     if any(type(value) is not bool for value in (home, stop, sender_stop)):
         raise ValueError("Expected boolean Quest buttons")
 
+    tracked = left["tracked"] and right["tracked"]
+    estop = stop or sender_stop
+    # Raw Hand follows the mode field. The left trigger is optional telemetry
+    # for the Home chord; senders need only hand_mm to describe translation.
+    button = "trigger" if mode == "hand" else "grip"
+    button_value = left.get(button, 0 if mode == "hand" else None)
+    clutch = False
+    if tracked and not estop:
+        if type(button_value) not in (int, float) or not 0 <= button_value <= 1:
+            raise ValueError(f"Left {button} must be in [0, 1]")
+        clutch = button_value >= 0.5
+    hand_mm = {"x": 0, "y": 0, "z": 0, "r": 0, "calibrated": False}
+    if mode == "hand" and tracked and not estop:
+        source = payload.get("hand_mm")
+        if not isinstance(source, dict):
+            raise ValueError("Expected hand_mm for Quest Hand mode")
+        # XYZ is transmitted in millimetres. The right stick controls wrist rotation.
+        hand_mm = {axis: source.get(axis) for axis in ("x", "y", "z", "calibrated")}
+        hand_mm["r"] = 0
+
+    jog = {"x": 0, "y": 0, "z": 0, "r": right["stick"].get("x")}
+    if mode == "jog":
+        jog.update(x=left["stick"].get("x"), y=left["stick"].get("y"), z=right["stick"].get("y"))
     command = validate_maintenance_control({
-        "mode": "jog", "seq": payload.get("seq"), "timestamp_ms": payload.get("timestamp_ms"),
-        "clutch": grip >= 0.5, "home": home, "estop": stop or sender_stop,
+        "mode": mode, "seq": payload.get("seq"), "timestamp_ms": payload.get("timestamp_ms"),
+        "clutch": clutch, "home": home, "estop": estop,
         "suction": trigger >= 0.5, "speed_pct": payload.get("speed_pct", 20),
-        "jog": {"x": left["stick"].get("x"), "y": left["stick"].get("y"),
-                "z": right["stick"].get("y"), "r": right["stick"].get("x")},
-        "hand_mm": {"x": 0, "y": 0, "z": 0, "r": 0, "calibrated": False},
+        "jog": jog, "hand_mm": hand_mm,
     })
-    return command, left["tracked"] and right["tracked"]
+    return command, tracked
 
 
 def maintenance_snapshot(physical: bool = False):
@@ -1002,7 +1046,7 @@ def maintenance_snapshot(physical: bool = False):
         tracked = True
         if isinstance(payload, dict) and any(key in payload for key in ("left", "right", "head")):
             snapshot["input_format"] = "quest_sticks"
-            control, tracked = decode_quest_sticks(payload)
+            control, tracked = decode_quest_controllers(payload)
         else:
             control = validate_maintenance_control(payload)
     except OSError:
@@ -1010,7 +1054,16 @@ def maintenance_snapshot(physical: bool = False):
     except (ValueError, OverflowError, RecursionError):
         return {**snapshot, "status": "invalid"}
     age_ms = time_ns() // 1_000_000 - control["timestamp_ms"]
-    if age_ms < -QUEST_FUTURE_MS:
+    if QUEST_CLOCK_LEAD_MS and snapshot.get("input_format") == "quest_sticks":
+        # Translate a known fast sender's clock into station time once. A repeated
+        # capture keeps the same timestamp, even as its age grows on every poll.
+        snapshot.update(clock_allowance_ms=QUEST_CLOCK_LEAD_MS,
+                        sender_timestamp_ms=control["timestamp_ms"], sender_lead_ms=-age_ms)
+        if -age_ms > QUEST_CLOCK_LEAD_MS:
+            return {**snapshot, "status": "clock_ahead", "seq": control["seq"], "clock_lead_ms": -age_ms}
+        control["timestamp_ms"] -= QUEST_CLOCK_LEAD_MS
+        age_ms += QUEST_CLOCK_LEAD_MS
+    elif age_ms < -QUEST_FUTURE_MS:
         if snapshot.get("input_format") != "quest_sticks":
             return {**snapshot, "status": "invalid"}
         # A fast HTTP read can finish just before a raw frame becomes eligible.
@@ -1020,12 +1073,13 @@ def maintenance_snapshot(physical: bool = False):
             sleep(wait_ms / 1000)
             age_ms = time_ns() // 1_000_000 - control["timestamp_ms"]
         if age_ms < -QUEST_FUTURE_MS:
-            return {**snapshot, "status": "clock_ahead"}
+            return {**snapshot, "status": "clock_ahead", "seq": control["seq"],
+                    "clock_lead_ms": -age_ms}
     max_age_ms = round(1000 * LEASE) if physical else CONTROL_MAX_AGE_MS
     if age_ms < max_age_ms and not tracked and not control["estop"]:
         return {**snapshot, "status": "untracked", "timestamp_ms": control["timestamp_ms"],
                 "age_ms": max(age_ms, 0), "max_age_ms": max_age_ms}
-    if physical and age_ms < max_age_ms and snapshot.get("input_format") == "quest_sticks":
+    if age_ms < max_age_ms and snapshot.get("input_format") == "quest_sticks":
         y = payload["left"].get("btn_y")
         if type(y) is bool:
             snapshot["quest_y"] = y

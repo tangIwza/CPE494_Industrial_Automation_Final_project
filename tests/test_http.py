@@ -213,7 +213,10 @@ class DashboardHTTPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status, 200)
             self.assertNotIn(token.encode(), data)
             self.assertNotIn(b'"session_id"', data)
-        self.assertEqual(json.loads(data)["home_pose"], config["points"]["P13"])
+        maintenance_state = json.loads(data)
+        self.assertEqual(maintenance_state["home_pose"], config["points"]["P13"])
+        self.assertEqual(maintenance_state["quest_hand_speed_pct"], 80)
+        self.assertEqual(maintenance_state["hand_workspace"], {"x": [-100, 350], "y": [-350, 350], "z": [-60, 200]})
         self.device.move.assert_not_called()
         self.assertEqual((await self.request("POST", "/api/stop", {}))[0], 200)
         with self.station.cv:
@@ -281,7 +284,8 @@ class DashboardHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request("POST", arm, {"source": "firebase", "headset_owned": True}))[0], 400)
         sample = {"status": "ready", "input_format": "quest_sticks", "quest_y": True,
                   "control": self.quest_packet(1)}
-        with patch.object(self.station, "quest_order_status", return_value="finish"), \
+        with patch("backend.QUEST_CLOCK_LEAD_MS", 0), \
+                patch.object(self.station, "quest_order_status", return_value="finish"), \
                 patch.object(self.station, "quest_sample", return_value=sample):
             token = self.station.arm_quest()
             state = self.station.maintenance_state()

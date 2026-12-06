@@ -24,9 +24,9 @@ function command(seq, time, fields = {}) {
 
 function rawControls(sim) {
   let seq = 0;
-  return (time, fields) => {
+  return (time, fields, questY) => {
     const frame = command(++seq, time, { clutch: false, suction: false, jog: origin, ...fields });
-    assert.equal(acceptQuestCommand(sim, frame, time, 0, 'quest_sticks'), true);
+    assert.equal(acceptQuestCommand(sim, frame, time, 0, 'quest_sticks', questY), true);
   };
 }
 
@@ -81,6 +81,246 @@ test('Fresh right trigger edges actuate the simulated valve with either Grip sta
   assert.equal(sim.suction, true);
   send(50, { clutch: true });
   assert.equal(sim.suction, false);
+});
+
+test('Y in Jog leaves Hand unanchored; the first calibrated Hand sample establishes zero', () => {
+  const sim = createQuestSimulation(0);
+  const send = rawControls(sim);
+  sim.pose = { x: 200, y: -100, z: 130, r: -75 };
+  const startPose = { ...sim.pose };
+  const hand = { x: -123, y: 521, z: 234, r: 81, calibrated: true };
+  send(0, { hand_mm: hand }, true);
+  assert.equal(sim.handOffset, null);
+  const moved = { ...hand, x: -120, y: 519, z: 235 };
+  send(10, { mode: 'hand', hand_mm: moved }, true);
+  assert.deepEqual(sim.handOffset, { x: 0, y: 0, z: 0 });
+  send(20, { mode: 'hand', clutch: true, hand_mm: moved }, true);
+  stepQuestSimulation(sim, 120);
+  assert.deepEqual(sim.pose, startPose);
+  send(125, { mode: 'hand', hand_mm: moved }, true);
+  assert.deepEqual(sim.handOffset, { x: 0, y: 0, z: 0 });
+  send(135, { mode: 'hand', hand_mm: moved }, false);
+  assert.equal(sim.handOffset, null);
+  send(145, { mode: 'hand', hand_mm: moved, clutch: true, suction: true, jog: { ...origin, r: 1 } }, false);
+  stepQuestSimulation(sim, 245);
+  assert.deepEqual(sim.pose, startPose);
+  assert.equal(sim.suction, false);
+  send(250, { mode: 'hand', hand_mm: moved }, true);
+  assert.deepEqual(sim.handOffset, { x: 0, y: 0, z: 0 });
+  assert.deepEqual(sim.pose, startPose);
+});
+
+test('Raw Hand follows normalized millimeters irrespective of left trigger state', () => {
+  const sim = createQuestSimulation(0);
+  const send = rawControls(sim);
+  const hand = { ...origin, x: 150, y: 470, z: 600, calibrated: true };
+  const frame = (time, pose, fields) => send(time, { mode: 'hand', hand_mm: pose, ...fields }, true);
+  frame(0, hand);
+  frame(10, hand, { clutch: true });
+  frame(20, { ...hand, x: 150.4, r: 160 }, { clutch: true, suction: true, jog: { ...origin, r: -0.55 } });
+  stepQuestSimulation(sim, 120);
+  assert.ok(Math.abs(sim.pose.x - 0.4) < 1e-9);
+  assert.deepEqual([sim.pose.y, sim.pose.z, sim.pose.r], [0, 0, -4.5]);
+  assert.equal(sim.suction, true);
+  frame(120, { ...hand, x: 220 }, { jog: { ...origin, r: 1 } });
+  stepQuestSimulation(sim, 220);
+  assert.ok(Math.abs(sim.pose.x - 8.4) < 1e-9);
+  assert.ok(Math.abs(sim.pose.r - 2.7) < 1e-9);
+  assert.equal(sim.suction, false);
+  frame(220, { ...hand, x: 220 }, { clutch: true });
+  stepQuestSimulation(sim, 320);
+  assert.ok(Math.abs(sim.pose.x - 16.4) < 1e-9);
+  frame(320, { ...hand, x: 221 }, { clutch: true, jog: { ...origin, r: 0.099 } });
+  stepQuestSimulation(sim, 420);
+  assert.ok(Math.abs(sim.pose.x - 24.4) < 1e-9);
+  assert.ok(Math.abs(sim.pose.r - 2.7) < 1e-9);
+});
+
+test('An uncalibrated raw Hand frame pauses XYZ while the right stick still rotates R', () => {
+  const sim = createQuestSimulation(0, 'firebase');
+  sim.pose = { x: 110, y: 20, z: 50, r: 0 };
+  const send = rawControls(sim);
+  send(0, { mode: 'hand' }, true);
+  assert.deepEqual(sim.handRobotOrigin, { x: 110, y: 20, z: 50 });
+  send(10, { mode: 'hand', clutch: true, hand_mm: { ...origin, x: 200, calibrated: false }, jog: { ...origin, r: 1 } }, true);
+  stepQuestSimulation(sim, 110);
+  assert.equal(sim.handRobotOrigin, null);
+  assert.deepEqual(sim.pose, { x: 110, y: 20, z: 50, r: 7.2 });
+  send(110, { mode: 'hand', hand_mm: { ...origin, x: 850, calibrated: true } }, true);
+  stepQuestSimulation(sim, 210);
+  assert.deepEqual(sim.handOffset, { x: 0, y: 0, z: 0 });
+  assert.deepEqual(sim.pose, { x: 110, y: 20, z: 50, r: 7.2 });
+  send(210, { mode: 'hand', hand_mm: { ...origin, x: 851, calibrated: true } }, true);
+  stepQuestSimulation(sim, 310);
+  assert.equal(sim.pose.x, 111);
+});
+
+test('switching directly to Hand starts calibrated XYZ while suppressing accessories held across the change', () => {
+  const sim = createQuestSimulation(0);
+  const send = rawControls(sim);
+  const active = { mode: 'hand', clutch: true, suction: true, home: true, jog: { ...origin, r: 1 } };
+  send(0, {}, true);
+  send(100, active, true);
+  send(200, { ...active, hand_mm: { ...origin, x: 500, calibrated: true } }, true);
+  stepQuestSimulation(sim, 300);
+  assert.deepEqual(sim.pose, { ...origin, x: 8 });
+  assert.equal(sim.suction, false);
+  send(300, { mode: 'hand', jog: { ...origin, r: -1 } }, true);
+  assert.equal(sim.suction, false);
+  assert.equal(sim.returningHome, false);
+  send(310, { mode: 'hand' }, true);
+  send(320, { ...active, home: false }, true);
+  stepQuestSimulation(sim, 420);
+  assert.equal(sim.pose.r, 7.2);
+  assert.equal(sim.suction, true);
+});
+
+test('Hand reanchors after feed loss even when the Quest restarts its sequence with a held left trigger', () => {
+  const sim = createQuestSimulation(0, 'firebase');
+  const frame = (seq, t, x, r = 1) => acceptQuestCommand(sim, command(seq, t, {
+    mode: 'hand', clutch: true, suction: true, home: true,
+    jog: { ...origin, r }, hand_mm: { ...origin, x, calibrated: true },
+  }), t, 0, 'quest_sticks', true);
+  assert.equal(frame(50, 100, -120), true);
+  assert.equal(frame(51, 200, -118), true);
+  stepQuestSimulation(sim, 300);
+  assert.deepEqual(sim.pose, { ...origin, x: 2 });
+  haltQuestSimulation(sim);
+  assert.equal(frame(0, 100, 500), false);
+  assert.equal(frame(0, 400, 500), true);
+  stepQuestSimulation(sim, 500);
+  assert.deepEqual(sim.pose, { ...origin, x: 2 });
+  assert.equal(frame(1, 500, 501), true);
+  stepQuestSimulation(sim, 600);
+  assert.deepEqual(sim.pose, { ...origin, x: 3 });
+  assert.equal(sim.suction, false);
+  assert.equal(sim.returningHome, false);
+});
+
+test('a confirmed Jog suction can release at the Hand transition or on the next fresh trigger edge', () => {
+  for (const heldAtEntry of [false, true]) {
+    const sim = createQuestSimulation(0);
+    const send = rawControls(sim);
+    send(0, {}, true);
+    send(5, { suction: true }, true);
+    assert.equal(sim.suction, true);
+    send(10, { mode: 'hand', clutch: true, suction: heldAtEntry }, true);
+    assert.equal(sim.suction, heldAtEntry);
+    send(15, { mode: 'hand', clutch: true }, true);
+    assert.equal(sim.suction, false);
+  }
+});
+
+test('Firebase Hand honors the workspace box and resets its reference on re-entry and feed expiry', () => {
+  const sim = createQuestSimulation(0);
+  const send = rawControls(sim);
+  const frame = (time, x, clutch, r = 0) => send(time, { mode: 'hand', clutch, speed_pct: 80,
+    hand_mm: { ...origin, x, calibrated: true }, jog: { ...origin, r } }, true);
+  sim.pose.x = 348;
+  frame(0, 200, false);
+  frame(10, 200, true);
+  for (let i = 1; i <= 6; i++) frame(10 + 100 * i, 300, true);
+  assert.equal(sim.pose.x, 350);
+  frame(700, -100, false);
+  send(710, { mode: 'jog' }, true);
+  frame(720, -100, false);
+  frame(730, -100, true);
+  frame(740, 200, true, 1);
+  stepQuestSimulation(sim, 840);
+  assert.equal(sim.pose.x, 350);
+  assert.equal(sim.pose.r, 7.2);
+  stepQuestSimulation(sim, 2300);
+  assert.equal(sim.status, 'stale');
+  const parked = { ...sim.pose };
+  frame(2400, 350, true, 1);
+  stepQuestSimulation(sim, 2500);
+  assert.deepEqual(sim.pose, parked);
+});
+
+test('Normalized Firebase Hand offsets from the measured pose, including grip-open changes, and reanchors on tracking recovery', () => {
+  const sim = createQuestSimulation(0, 'firebase');
+  sim.pose = { x: 140, y: -70, z: 80, r: 3 };
+  let seq = 0;
+  const frame = (t, x, y, z, clutch, calibrated = true, r = 0) => {
+    const control = command(++seq, t, { mode: 'hand', clutch, suction: false, jog: origin, speed_pct: 80, hand_mm: { x, y, z, r, calibrated } });
+    assert.equal(acceptQuestCommand(sim, control, t, 0), true);
+  };
+  frame(0, 100, 200, -500, false);
+  frame(100, 101, 199, -499, false);
+  stepQuestSimulation(sim, 200);
+  assert.deepEqual(sim.pose, { x: 140, y: -70, z: 80, r: 3 });
+  assert.deepEqual(sim.handOffset, { x: 1, y: -1, z: 1 });
+  frame(200, 101, 199, -499, true);
+  stepQuestSimulation(sim, 300);
+  assert.deepEqual(sim.pose, { x: 141, y: -71, z: 81, r: 3 });
+  frame(300, 0, 0, 0, true, false);
+  assert.equal(sim.handOffset, null);
+  frame(400, 810, -620, 100, true);
+  stepQuestSimulation(sim, 500);
+  assert.deepEqual(sim.handOffset, { x: 0, y: 0, z: 0 });
+  assert.deepEqual(sim.pose, { x: 141, y: -71, z: 81, r: 3 });
+});
+
+test('raw Hand follows from P13 at fixed 80% regardless of sender speed and caps Z at 200 mm', () => {
+  for (const speed of [20, 40, 80]) {
+    const sim = createQuestSimulation(0, 'firebase');
+    sim.pose = { x: 225.7, y: 68.5, z: 131.12, r: 69.3 };
+    const send = rawControls(sim);
+    const frame = (time, z) => send(time, { mode: 'hand', speed_pct: speed, hand_mm: { ...origin, z, calibrated: true } }, true);
+    frame(0, 200);
+    frame(10, 230);
+    stepQuestSimulation(sim, 110);
+    assert.equal(sim.pose.z, 139.12);
+    for (const time of [210, 310, 410]) stepQuestSimulation(sim, time);
+    assert.equal(sim.pose.z, 161.12);
+    frame(415, 400);
+    for (let time = 515; time <= 1015; time += 100) stepQuestSimulation(sim, time);
+    assert.equal(sim.pose.z, 200);
+  }
+});
+
+test('raw Hand Home still uses the sender speed preset', () => {
+  for (const speed of [20, 40]) {
+    const sim = createQuestSimulation(0, 'firebase');
+    sim.pose.x = 70;
+    const send = rawControls(sim);
+    send(0, { mode: 'hand', speed_pct: speed }, true);
+    send(10, { mode: 'hand', speed_pct: speed, clutch: true, home: true }, true);
+    stepQuestSimulation(sim, 110);
+    assert.equal(sim.status, 'home');
+    assert.equal(sim.pose.x, 70 - speed / 10);
+  }
+});
+
+test('Firebase Hand clamps both ends of X/Y/Z in station coordinates and waits for Jog when starting outside', () => {
+  for (const [axis, low, high] of [['x', -100, 350], ['y', -350, 350], ['z', -60, 200]]) {
+    for (const [edge, sign] of [[low, -1], [high, 1]]) {
+      const sim = createQuestSimulation(0);
+      sim.pose[axis] = edge - sign;
+      const send = rawControls(sim);
+      send(0, { mode: 'hand' }, true);
+      send(10, { mode: 'hand', clutch: true, speed_pct: 80, hand_mm: { ...origin, [axis]: sign * 400, calibrated: true } }, true);
+      stepQuestSimulation(sim, 110);
+      assert.equal(sim.pose[axis], edge);
+    }
+  }
+  const sim = createQuestSimulation(0);
+  sim.pose.z = 215;
+  const send = rawControls(sim);
+  send(0, { mode: 'hand' }, true);
+  send(10, { mode: 'hand', clutch: true, hand_mm: { ...origin, z: -20, calibrated: true } }, true);
+  stepQuestSimulation(sim, 110);
+  assert.equal(sim.pose.z, 215);
+  assert.equal(sim.status, 'outside');
+  send(120, {}, true);
+  send(130, { jog: { ...origin, z: -1 } }, true);
+  for (let t = 230; t <= 430; t += 100) stepQuestSimulation(sim, t);
+  assert.ok(sim.pose.z < 200);
+  const parked = sim.pose.z;
+  send(430, { mode: 'hand' }, true);
+  send(440, { mode: 'hand', clutch: true, hand_mm: { ...origin, z: 1, calibrated: true }, speed_pct: 80 }, true);
+  stepQuestSimulation(sim, 540);
+  assert.equal(sim.pose.z, parked + 1);
 });
 
 test('Held trigger at start, reconnect, E-stop and the first neutral never act as valve edges', () => {

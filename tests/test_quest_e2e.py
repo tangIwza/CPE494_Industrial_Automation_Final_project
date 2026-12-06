@@ -98,10 +98,14 @@ class Controller:
 
             result = ""
             if command.startswith("MovL(") and channel == "motion":
-                x, y, z, r, speed, cp = command[5:-1].split(",")
-                if cp != "CP=50":
+                x, y, z, r, speed, *blend = command[5:-1].split(",")
+                if blend not in ([], ["CP=50"]):
                     return f"-1,{{}},{command};"
                 self.pending.append((tuple(map(float, (x, y, z, r))), int(speed.removeprefix("SpeedL="))))
+            elif command == "Sync()" and channel == "motion":
+                if self.pending:
+                    self.pose = self.pending[-1][0]
+                    self.pending.clear()
             elif channel != "dashboard":
                 return f"-1,{{}},{command};"
             elif command == "GetPose()":
@@ -146,6 +150,7 @@ class QuestTransportE2E(unittest.TestCase):
         self.addCleanup(server.shutdown)
 
     def setUp(self):
+        self.override(backend, "QUEST_CLOCK_LEAD_MS", 0)
         self.feed = ThreadingHTTPServer((HOST, 0), LatestControl)
         self.feed.lock = threading.Lock()
         self.feed.offline = threading.Event()
@@ -184,16 +189,22 @@ class QuestTransportE2E(unittest.TestCase):
         self.seq = self.permit_seq = 0
 
     def write(self, x=0, grip=False, *, seq=None, age_ms=0, estop=False, raw=False, trigger=0,
-              tracked=True, home=False, left_y=0, right_stick=(0, 0), y_button=False):
+              tracked=True, home=False, left_y=0, right_stick=(0, 0), y_button=False,
+              mode="jog", hand_xyz=None, left_trigger=None, clutch=False):
         self.seq += 1
         frame = {"seq": self.seq if seq is None else seq, "timestamp_ms": time.time_ns() // 1_000_000 - age_ms,
-                 "mode": "jog", "speed_pct": 20, "clutch": False, "home": False, "suction": False,
+                 "mode": mode, "speed_pct": 20, "clutch": clutch, "home": False, "suction": False,
                  "estop": estop, "jog": dict.fromkeys("xyzr", 0)}
         if raw:
             frame["left"] = {"tracked": True, "stick": {"x": x, "y": left_y}, "grip": int(grip),
                              "btn_x": home, "btn_y": y_button}
+            if left_trigger is not None:
+                frame["left"]["trigger"] = left_trigger
             frame["right"] = {"tracked": tracked, "stick": {"x": right_stick[0], "y": right_stick[1]},
                               "trigger": trigger, "btn_b": False}
+            if hand_xyz is not None:
+                frame["hand_mm"] = {**dict(zip("xyz", hand_xyz)), "r": 0, "calibrated": True}
+                frame["right"]["pos"] = {"x": .1, "y": .2, "z": .3}
         else:
             frame["jog"]["x"] = x
             frame["clutch"] = grip
@@ -285,6 +296,204 @@ class QuestTransportE2E(unittest.TestCase):
         self.assertEqual(ended["phase"], "stopped", ended)
         self.assertIn("DisableRobot()", self.controller.log("dashboard"))
         self.assertNotIn("DOExecute(9,1)", self.controller.log("dashboard"))
+
+    def test_sender_mode_switches_jog_and_hand_with_y_held_through_firebase_api_and_tcp(self):
+        order_url = f"http://{HOST}:{self.feed.server_port}{LATEST}"
+        self.override(backend, "LATEST_URL", order_url)
+        http_json(order_url, "PUT", {"status": "paid"})
+        entry = (250., 684., 572.)
+        next_pos = (258., 678., 576.)
+        def send(pos=entry, *, mode="hand", left_trigger=None, y=True, **options):
+            # The headset holds its physical mode selector throughout Hand.
+            pressed = int(mode == "hand") if left_trigger is None else left_trigger
+            self.write(raw=True, hand_xyz=pos, mode=mode, left_trigger=pressed, y_button=y, **options)
+
+        send(mode="jog")
+        self.station.quest_worker = threading.Thread(target=run_quest_supervisor,
+                                                    args=(self.station, self.station.quest_shutdown), daemon=True)
+        self.station.quest_worker.start()
+        self.until(lambda s: "finish" in (s["quest_message"] or ""), lambda: send(mode="jog"))
+        http_json(order_url, "PUT", {"status": "finish"})
+        jog = self.until(lambda s: s["accepted_mode"] == "jog" and s["neutral_seen"],
+                         lambda: send(next_pos, mode="jog"))
+        # Toggle only left.trigger while Y stays on; check the decoded command for each exact frame.
+        for pressed in (0., 1.):
+            send(next_pos, mode="jog", left_trigger=pressed)
+            command = http_json(self.api + "/control?physical=true")["control"]
+            self.assertEqual((command["seq"], command["mode"]), (self.seq, "jog"))
+        ready = self.until(lambda s: s["accepted_mode"] == "hand" and s["neutral_seen"] and
+                           s["hand_robot_origin"] is not None,
+                           lambda: send(next_pos, left_trigger=1, trigger=1, right_stick=(1, 0)))
+        self.assertNotIn("DOExecute(9,1)", self.controller.log("dashboard"))
+        self.assertEqual(ready["quest_generation"], jog["quest_generation"])
+        self.assertEqual(ready["hand_offset"], dict.fromkeys("xyz", 0))
+        origin = ready["pose"]
+        self.assertEqual(self.controller.log("motion"), [])
+
+        # The left trigger has stayed held since entering Hand. No release/repress is possible on this sender.
+        changed = (260., 674., 579.)
+        target = [origin[0] + 2, origin[1] - 4, origin[2] + 3, origin[3]]
+        moved = self.until(lambda s: s["accepted_clutch"] is True and
+                           all(abs(a - b) < .2 for a, b in zip(s["pose"], target)),
+                           lambda: send(changed, left_trigger=1, grip=False, clutch=False), timeout=5)
+        self.assertEqual(moved["hand_offset"], dict(x=2, y=-4, z=3))
+        self.assertIn("Sync()", self.controller.log("motion"))
+        # If another sender keeps the mode while letting go of all buttons, Hand still follows.
+        later = (264., 676., 581.)
+        target = [origin[0] + 6, origin[1] - 2, origin[2] + 5, origin[3]]
+        moved = self.until(lambda s: s["accepted_clutch"] is False and
+                           all(abs(a - b) < .05 for a, b in zip(s["pose"], target)),
+                           lambda: send(later, left_trigger=0, grip=False, clutch=False), timeout=5)
+        self.assertEqual(moved["hand_offset"], dict(x=6, y=-2, z=5))
+        self.until(lambda s: s["pose"][3] > origin[3], lambda: send(later, right_stick=(.55, 0)))
+        self.until(lambda s: s["suction"] is True, lambda: send(later, trigger=1))
+        self.until(lambda s: s["suction"] is False, lambda: send(later))
+        moves = len(self.controller.log("motion"))
+        self.until(lambda s: s["accepted_mode"] == "jog" and not s["neutral_seen"],
+                   lambda: send(next_pos, mode="jog", x=1, trigger=1))
+        back = self.until(lambda s: s["accepted_mode"] == "jog" and s["neutral_seen"],
+                          lambda: send(next_pos, mode="jog"))
+        self.assertEqual(back["quest_generation"], jog["quest_generation"])
+        self.assertEqual(len(self.controller.log("motion")), moves)
+        outputs = self.controller.log("dashboard")
+        self.assertEqual((outputs.count("DOExecute(9,1)"), outputs.count("DOExecute(10,1)")), (1, 1))
+        self.until(lambda s: s["jog_speed_pct"] == 50 and s["pose"][0] > back["pose"][0],
+                   lambda: send(next_pos, mode="jog", x=.55))
+        self.assertTrue(any("CP=50" in command for command in self.controller.log("motion")[moves:]))
+        self.until(lambda s: not s["active"], lambda: send(next_pos, mode="jog", y=False))
+        # Allow the independent supervisor to see the OFF before the next ON.
+        for _ in range(4):
+            send(next_pos, y=False)
+            time.sleep(.075)
+        count = len(self.controller.log("motion"))
+        restarted = self.until(lambda s: s["active"] and s["neutral_seen"] and s["hand_offset"] is not None,
+                               lambda: send((100., 200., 300.)))
+        self.assertEqual(restarted["hand_offset"], dict.fromkeys("xyz", 0))
+        self.assertEqual(len(self.controller.log("motion")), count)
+
+    def test_raw_hand_from_p13_sends_one_absolute_movel_at_80_and_clamps_z200(self):
+        p13 = (225.66, 68.54, 131.12, 69.34)
+        with self.controller.lock:
+            self.controller.pose = p13
+        order_url = f"http://{HOST}:{self.feed.server_port}{LATEST}"
+        self.override(backend, "LATEST_URL", order_url)
+        http_json(order_url, "PUT", {"status": "finish"})
+
+        def send(x=124.5, z=48.2):
+            self.write(raw=True, mode="hand", y_button=True, left_trigger=1, hand_xyz=(x, -32., z))
+
+        send()
+        self.station.quest_worker = threading.Thread(target=run_quest_supervisor,
+                                                    args=(self.station, self.station.quest_shutdown), daemon=True)
+        self.station.quest_worker.start()
+        armed = self.until(lambda s: s["hand_robot_origin"] is not None, send)
+        self.assertEqual(tuple(armed["hand_robot_origin"]), p13)
+        self.assertEqual(self.controller.log("motion"), [])
+
+        for z, goal_z in ((48.2, 131.12), (148.2, 200.)):
+            goal = (255.66, 68.54, goal_z, 69.34)
+            self.until(lambda s: tuple(s["pose"]) == goal, lambda: send(154.5, z))
+            self.assertEqual(self.controller.log("motion")[-2:], [
+                f"MovL({goal[0]:.6f},{goal[1]:.6f},{goal[2]:.6f},{goal[3]:.6f},SpeedL=80)",
+                "Sync()",
+            ])
+        self.assertEqual(len(self.controller.log("motion")), 4)
+
+    def test_early_frame_brakes_then_neutral_recovers_same_quest_session(self):
+        order_url = f"http://{HOST}:{self.feed.server_port}{LATEST}"
+        self.override(backend, "LATEST_URL", order_url)
+        http_json(order_url, "PUT", {"status": "finish"})
+        def send(x=0, **options):
+            self.write(x, raw=True, y_button=True, **options)
+
+        send()
+        self.station.quest_worker = threading.Thread(target=run_quest_supervisor,
+                                                    args=(self.station, self.station.quest_shutdown), daemon=True)
+        self.station.quest_worker.start()
+        ready = self.until(lambda s: s["neutral_seen"], send)
+        self.until(lambda s: s["jog_speed_pct"] > 0, lambda: send(.55))
+        send(1, age_ms=-1600, trigger=1)
+        rejected = http_json(self.api + "/control?physical=true")
+        self.assertEqual(rejected["status"], "clock_ahead")
+        self.assertGreater(rejected["clock_lead_ms"], 1000)
+        self.assertIsNone(rejected["control"])
+        self.until(lambda s: s["phase"] == "waiting_feed")
+        resumed = self.until(lambda s: s["neutral_seen"], send)
+        self.assertEqual(resumed["quest_generation"], ready["quest_generation"])
+        self.assertEqual(self.controller.log("dashboard").count("EnableRobot()"), 1)
+        self.assertNotIn("DOExecute(9,1)", self.controller.log("dashboard"))
+        self.until(lambda s: s["jog_speed_pct"] > 0, lambda: send(.55))
+
+    def test_fast_raw_clock_and_frozen_seq_through_headset_owned_station(self):
+        # Use the production timing range, with no browser permit and no changes to Y.
+        self.override(backend, "QUEST_CLOCK_LEAD_MS", 800)
+        order_url = f"http://{HOST}:{self.feed.server_port}{LATEST}"
+        self.override(backend, "LATEST_URL", order_url)
+        http_json(order_url, "PUT", {"status": "finish"})
+
+        def send(x=0, **kwargs):
+            self.write(x=x, raw=True, y_button=True, age_ms=-520, **kwargs)
+
+        send(1, trigger=1)
+        self.station.quest_worker = threading.Thread(target=run_quest_supervisor,
+                                                    args=(self.station, self.station.quest_shutdown), daemon=True)
+        self.station.quest_worker.start()
+        starting = self.until(lambda s: s["active"], lambda: send(1, trigger=1))
+        self.assertFalse(starting["neutral_seen"])
+        self.assertEqual(self.controller.log("motion"), [])
+        self.assertNotIn("DOExecute(9,1)", self.controller.log("dashboard"))
+        ready = self.until(lambda s: s["neutral_seen"], send)
+        self.assertEqual(ready["owner"], "quest")
+        self.until(lambda s: s["jog_speed_pct"] == 50 and s["pose"][0] > ready["pose"][0],
+                   lambda: send(.55))
+
+        # At this point the sender freezes while the stick is deflected.
+        observed = http_json(self.api + "/control?physical=true")
+        self.assertEqual(observed["status"], "ready")
+        self.assertEqual(observed["sender_timestamp_ms"] - observed["control"]["timestamp_ms"], 800)
+        self.until(lambda s: not s["active"])
+        expired = http_json(self.api + "/control?physical=true")
+        self.assertEqual(expired["status"], "stale")
+        self.assertEqual(expired["control"]["seq"], observed["control"]["seq"])
+        self.assertEqual(expired["control"]["timestamp_ms"], observed["control"]["timestamp_ms"])
+        self.assertIn("DisableRobot()", self.controller.log("dashboard"))
+
+    def test_site_clock_profile_keeps_jog_in_one_session_across_old_lead_limit(self):
+        self.override(backend, "QUEST_CLOCK_LEAD_MS", 1000)
+        order_url = f"http://{HOST}:{self.feed.server_port}{LATEST}"
+        self.override(backend, "LATEST_URL", order_url)
+        http_json(order_url, "PUT", {"status": "finish"})
+
+        def send(lead=780, stick=0):
+            self.write(stick, raw=True, y_button=True, age_ms=-lead)
+
+        send()
+        self.station.quest_worker = threading.Thread(target=run_quest_supervisor,
+                                                    args=(self.station, self.station.quest_shutdown), daemon=True)
+        self.station.quest_worker.start()
+        ready = self.until(lambda s: s["active"] and s["neutral_seen"], send)
+        self.assertEqual(ready["clock_allowance_ms"], 1000)
+        for lead, stick, speed in ((780, .4, 40), (835, .55, 50), (780, .4, 40), (835, .55, 50)):
+            with self.subTest(lead=lead):
+                moving = self.until(lambda s: s["jog_speed_pct"] == speed and
+                                    any(cmd.endswith(f"SpeedL={speed},CP=50)") for cmd in self.controller.log("motion")),
+                                    lambda: send(lead, stick))
+                self.assertEqual(moving["quest_generation"], ready["quest_generation"])
+                self.assertEqual(moving["owner"], "quest")
+                self.assertTrue(moving["neutral_seen"])
+        self.assertGreater(moving["pose"][0], ready["pose"][0])
+        observed = http_json(self.api + "/control?physical=true")
+        self.assertEqual(observed["status"], "ready")
+        self.assertEqual(observed["sender_timestamp_ms"] - observed["control"]["timestamp_ms"], 1000)
+
+        # Freeze the last value in the simulated RTDB, leaving Y and the stick engaged.
+        self.until(lambda s: not s["active"])
+        expired = http_json(self.api + "/control?physical=true")
+        self.assertEqual(expired["status"], "stale")
+        for key in ("seq", "timestamp_ms"):
+            self.assertEqual(expired["control"][key], observed["control"][key])
+        self.assertEqual(self.controller.log("dashboard").count("EnableRobot()"), 1)
+        self.assertIn("DisableRobot()", self.controller.log("dashboard"))
 
     def test_both_raw_sticks_move_all_four_axes_without_grip(self):
         origin = self.arm(raw=True)["pose"]

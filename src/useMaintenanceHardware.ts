@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { jogProfile, type QuestCommand } from './questSimulation.ts';
+import { HAND_WORKSPACE, insideHandWorkspace, jogProfile, type HandWorkspace, type PositionXYZ, type QuestCommand } from './questSimulation.ts';
 import type { Pose } from './types';
 
 type Source = 'local' | 'firebase';
@@ -14,6 +14,10 @@ interface HardwareState {
   quest_message?: string | null;
   pose: Pose | null;
   home_pose: Pose | null;
+  hand_robot_origin?: Pose | null;
+  quest_hand_speed_pct?: number;
+  hand_workspace?: HandWorkspace;
+  hand_offset?: PositionXYZ | null;
   suction: boolean | null;
   error: string | null;
   message?: string | null;
@@ -22,7 +26,46 @@ interface HardwareState {
   centering_jog?: boolean;
   neutral_seen?: boolean;
   moves_sent?: number;
+  last_target?: Pose | null;
   jog_speed_pct?: number;
+}
+
+// The feed and the robot session are polled independently. Calculate a goal only from a single robot-state snapshot.
+export function firebaseHandFeedback(state: HardwareState | null, feed: QuestFeedStatus, command: QuestCommand | null, raw: boolean) {
+  const waiting = (message: string) => ({ message, target: null as PositionXYZ | null, limited: [] as string[] });
+  if (!state) return waiting('รอสถานะ MG400 จาก backend');
+  if (!state.active) return waiting(state.error || 'ยังไม่มีเซสชันควบคุม MG400 จาก Firebase');
+  if (state.source !== 'firebase') return waiting(state.source === 'local' ? 'MG400 อยู่ในการควบคุมของจอยบนเว็บ' : 'รอ backend ยืนยันแหล่งควบคุม MG400');
+  if (state.error) return waiting(state.error);
+  if (feed !== 'ready' || !command || state.phase === 'waiting_feed') return waiting('พัก XYZ ระหว่างรอเฟรม Quest ที่พร้อม');
+  if (command.estop) return waiting('พัก XYZ · Quest ส่ง E-stop');
+  if (state.accepted_mode && state.accepted_mode !== command.mode) return waiting(`Firebase ส่ง Hand · backend ยังรับ ${state.accepted_mode === 'jog' ? 'Jog' : state.accepted_mode}`);
+  if (!raw && !state.neutral_seen) return waiting('รอจอยกลาง · ส่ง clutch = false โดยปิด Home และหัวดูด');
+  if (state.accepted_mode !== 'hand') return waiting('รอ backend รับคำสั่ง Hand');
+  if (state.phase !== 'ready' && state.phase !== 'moving') return waiting(state.message || 'กำลังรอ MG400 พร้อม');
+  if (!raw && command.home && command.clutch) return waiting('Quest ขอให้กลับ Home');
+  const base = state.hand_robot_origin, offset = state.hand_offset, pose = state.pose;
+  if (!command.hand_mm.calibrated) return waiting('พัก XYZ · รอ hand_mm ที่ปรับเทียบแล้ว');
+  if (!base || !offset || !pose) return waiting('รอพิกัดเริ่มต้นของแขนและระยะมือจาก backend');
+  const start = { x: base[0], y: base[1], z: base[2] };
+  const workspace = state.hand_workspace ?? HAND_WORKSPACE;
+  if (!insideHandWorkspace(start, workspace) || !insideHandWorkspace({ x: pose[0], y: pose[1], z: pose[2] }, workspace))
+    return waiting('พัก XYZ · ใช้ Jog กลับเข้าขอบเขตแล้วเข้า Hand ใหม่');
+  const target = { ...start }, limited: string[] = [];
+  for (const axis of ['x', 'y', 'z'] as const) {
+    const desired = start[axis] + offset[axis];
+    if (!Number.isFinite(desired)) return waiting('รอพิกัด Hand ที่สมบูรณ์จาก backend');
+    const [min, max] = workspace[axis];
+    target[axis] = Math.max(min, Math.min(max, desired));
+    if (target[axis] !== desired) limited.push(axis.toUpperCase());
+  }
+  if (raw) return { message: 'backend รับโหมด Hand แล้ว · ขยับมือขวาเพื่อเลื่อน XYZ', target, limited };
+  if (state.accepted_clutch == null) return waiting('รอ backend ยืนยันค่า clutch');
+  const message = state.accepted_clutch !== command.clutch
+    ? `Firebase ส่ง clutch = ${command.clutch} · backend ล่าสุดยังรับ ${state.accepted_clutch}${state.accepted_clutch ? '' : ' จึงพัก XYZ'}`
+    : state.accepted_clutch ? 'backend รับ clutch = true · เปิดการตามมือ XYZ'
+    : 'XYZ พักอยู่ · backend รับ clutch = false เปิด clutch บน Quest เพื่อให้แขนตามมือ';
+  return { message, target, limited };
 }
 
 class HardwareHttpError extends Error {
