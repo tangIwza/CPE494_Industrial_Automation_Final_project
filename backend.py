@@ -6,7 +6,7 @@ import argparse
 import asyncio
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 from http.client import HTTPException as HTTPReadError
@@ -28,11 +28,15 @@ from fastapi.staticfiles import StaticFiles
 import uvicorn
 
 if __package__:
-    from .dobot_api import DASHBOARD_PORT, MOTION_PORT, CoordinateFrameError, HardwareRobot, RobotError, read_feedback_pose
+    from .dobot_api import DASHBOARD_PORT, MOTION_PORT, CoordinateFrameError, HardwareRobot, RobotError, read_feedback
+    from .twin_motion import JogCommand, forward, inverse, within_joint_limits
+    from .twin_payload import TwinPayload
     from .maintenance_robot import HAND_XYZ_LIMITS, LEASE, QUEST_FUTURE_MS, QUEST_HAND_SPEED_PCT, PhysicalMaintenance
     from .quest_headset import quest_stop_observation, run_quest_supervisor
 else:
-    from dobot_api import DASHBOARD_PORT, MOTION_PORT, CoordinateFrameError, HardwareRobot, RobotError, read_feedback_pose
+    from dobot_api import DASHBOARD_PORT, MOTION_PORT, CoordinateFrameError, HardwareRobot, RobotError, read_feedback
+    from twin_motion import JogCommand, forward, inverse, within_joint_limits
+    from twin_payload import TwinPayload
     from maintenance_robot import HAND_XYZ_LIMITS, LEASE, QUEST_FUTURE_MS, QUEST_HAND_SPEED_PCT, PhysicalMaintenance
     from quest_headset import quest_stop_observation, run_quest_supervisor
 
@@ -134,16 +138,24 @@ class SimulationRobot:
     def open(self):
         pass
 
-    def move(self, kind, pose, speed_percent=None):
+    def move(self, kind, pose, speed_percent=None, *, cancelled=None):
         duration = 0.20 if speed_percent is None else 0.20 * 100 / speed_percent
         origin = self.position.copy()
+        joint_move = kind == "JointMovJ"
+        if joint_move:
+            origin = inverse(origin)
+            if origin is None:
+                raise ValueError("ตำแหน่งจำลองอยู่นอกระยะแขน")
         start = monotonic()
         while True:
-            elapsed = monotonic() - start
-            if elapsed >= duration:
-                self.position[:] = pose
+            if cancelled is not None and cancelled.is_set():
                 return
-            self.position[:] = [a + (b - a) * elapsed / duration for a, b in zip(origin, pose)]
+            elapsed = monotonic() - start
+            fraction = min(1., elapsed / duration)
+            current = pose if fraction == 1 else [a + (b - a) * fraction for a, b in zip(origin, pose)]
+            self.position[:] = forward(current) if joint_move else current
+            if fraction == 1:
+                return
             if self.cancel.wait(min(0.025, duration - elapsed)):
                 raise Interrupted("Stopped during simulated travel")
 
@@ -154,15 +166,20 @@ class SimulationRobot:
     def halt(self):
         self.cancel.set()
 
+    def cancel_step(self):
+        # The per-step event wakes the simulated move independently of the order session.
+        pass
+
     def close(self):
         self.halt()
 
 
 class Run:
-    def __init__(self, robot, config, manual_point=None):
+    def __init__(self, robot, config, manual_point=None, *, jog_only=False):
         self.robot = robot
         self.config = config
         self.manual_point = manual_point
+        self.jog_only = jog_only
         self.connected = False
         self.order_read = Lock()
         self.stop = Event()
@@ -174,16 +191,29 @@ class Run:
 
 
 class Station:
-    def __init__(self, db_path, hardware=False, robot_ip=ROBOT_IP, *, watch_quest=False):
+    def __init__(self, db_path, hardware=False, robot_ip=ROBOT_IP, *, watch_quest=False, simulation_data_dir=None):
         self.store = Store(db_path)
+        if not hardware and simulation_data_dir is not None:
+            self.store.import_simulation_reference(simulation_data_dir)
         self.mode = "hardware" if hardware else "simulation"
         self.robot_ip = robot_ip
         self.simulated_position = [0., 0., 0., 0.]
+        self.simulation_has_pose = False
         self.feedback_lock = Lock()
         self.feedback_time = -math.inf
         self.feedback = None
+        self.feedback_timer = None
+        self.feedback_changed = -math.inf
+        self.feedback_stamp = None
         self.cv = Condition()
         self.run = None
+        self.jog_command = None
+        self.jog_cancel = Event()
+        self.jog_moving = False
+        self.jog_braking = False
+        self.jog_brake_error = None
+        self.jog_last = None
+        self.twin_payload = TwinPayload()
         self.maintenance = None
         self.maintenance_id = None
         self.maintenance_worker = None
@@ -245,22 +275,168 @@ class Station:
     def live_pose(self):
         if self.mode == "simulation":
             return {"mode": self.mode, "status": "live", "pose": self.simulated_position.copy()}
+        sample = self._sample()
+        return {key: sample[key] for key in ("mode", "status", "pose", "reason") if key in sample}
+
+    def _sample(self, *, fresh=False):
+        if self.mode == "simulation":
+            pose = self.simulated_position.copy()
+            # Until the order simulator first moves, its legacy Setup pose is a zero sentinel.
+            if not self.simulation_has_pose and not any(pose):
+                pose = forward((0., 0., 0., 0.))
+            return {"mode": self.mode, "status": "live", "pose": pose, "joints": inverse(pose),
+                    "sampled_at_ms": time_ns() // 1_000_000}
         # Concurrent Setup tabs share the same recent result. Keep feedback I/O
         # independent of the station lock and the motion/stop command sockets.
         with self.feedback_lock:
-            if monotonic() - self.feedback_time >= 0.10:
+            if fresh or monotonic() - self.feedback_time >= 0.10:
                 try:
-                    point = read_feedback_pose(self.robot_ip)
-                    self.feedback = {"mode": self.mode, "status": "live", "pose": point}
+                    frame = read_feedback(self.robot_ip)
+                    now = monotonic()
+                    if frame["timer"] != self.feedback_timer:
+                        self.feedback_timer = frame["timer"]
+                        self.feedback_changed = now
+                        self.feedback_stamp = time_ns() // 1_000_000
+                    if now - self.feedback_changed > 0.65:
+                        raise TimeoutError("MG400 feedback timer stopped")
+                    self.feedback = {"mode": self.mode, "status": "live", "pose": frame["pose"],
+                                     "joints": frame["joints"], "sampled_at_ms": self.feedback_stamp,
+                                     "robot_mode": frame["robot_mode"],
+                                     "digital_outputs": frame["digital_outputs"]}
                 except (OSError, RobotError) as exc:
                     reason = "connection"
                     if isinstance(exc, CoordinateFrameError):
                         reason = "coordinate_frame"
                     elif isinstance(exc, RobotError):
                         reason = "invalid_feedback"
-                    self.feedback = {"mode": self.mode, "status": "unavailable", "pose": None, "reason": reason}
+                    self.feedback = {"mode": self.mode, "status": "unavailable", "pose": None,
+                                     "joints": None, "sampled_at_ms": None, "reason": reason}
                 self.feedback_time = monotonic()
             return self.feedback
+
+    def _jog_blocker(self):
+        # Called under cv. Reservations participate in the same lock as order claims and Quest.
+        if self.jog_command:
+            return "กำลังขยับหนึ่งก้าว"
+        if self.maintenance or self.quest_transition:
+            return "Maintenance หรือ Quest กำลังใช้แขน"
+        if self.closing or self.phase not in ("stopped", "idle") or self.error:
+            return "สถานีกำลังทำงาน กำลังหยุด หรือมีข้อผิดพลาด"
+        if self.active or self.store.has_queued():
+            return "มีออเดอร์กำลังทำหรือรอในคิว"
+        return None
+
+    def telemetry(self):
+        sample = dict(self._sample())
+        bits = sample.pop("digital_outputs", None)
+        with self.cv:
+            reason = self._jog_blocker()
+            reason = reason or self._step_feedback_error(sample)
+            outputs = self.outputs.copy()
+            if self.mode == "hardware":
+                outputs = {ch: None if bits is None else bool(bits & (1 << (ch - 1))) for ch in outputs}
+            return {**sample, "outputs": outputs, "payload": self.twin_payload.snapshot(),
+                    "jog": {"available": reason is None, "reason": reason, "last": self.jog_last,
+                            "active_id": self.jog_command.id if self.jog_command else None}}
+
+    @staticmethod
+    def _step_feedback_error(sample):
+        if sample["status"] != "live":
+            return "ไม่มี feedback สดจากแขนกล"
+        if sample["mode"] == "hardware" and sample["robot_mode"] not in (4, 5):
+            return f"คอนโทรลเลอร์ไม่ว่างสำหรับ Jog (RobotMode {sample['robot_mode']})"
+        return None
+
+    def jog_step(self, data):
+        command = JogCommand.parse(data)
+        with self.cv:
+            if self.store.jog_was_accepted(command):
+                return {"id": command.id}
+            reason = self._jog_blocker()
+            if reason:
+                raise StateConflict(reason)
+            self.store.record_jog(command)
+            self.jog_command = command
+            self.jog_cancel = Event()
+            self.jog_brake_error = None
+            try:
+                if self.run is None:
+                    self._start_run(jog_only=True)
+                else:
+                    self.phase = "manual"
+                    self.cv.notify_all()
+            except Exception:
+                self.jog_command = None
+                raise
+            return {"id": command.id}
+
+    def stop_jog(self, data):
+        if set(data) != {"id"} or not isinstance(data["id"], str):
+            raise ValueError("ระบุรหัสก้าวที่ต้องการหยุด")
+        with self.cv:
+            if not self.jog_command or self.jog_command.id != data["id"]:
+                return  # A delayed Stop must never brake a newer step or order.
+            self.jog_cancel.set()
+            if not self.jog_moving or self.jog_braking:
+                return
+            self.jog_braking = True
+            robot = self.run.robot
+        try:
+            robot.cancel_step()
+        except Exception as exc:
+            with self.cv:
+                self.jog_brake_error = str(exc)
+            raise
+        finally:
+            with self.cv:
+                self.jog_braking = False
+                self.cv.notify_all()
+
+    def _complete_jog(self, status, error=None):
+        # cv is held throughout. This releases both the motion and brake reservation.
+        self.jog_last = {"id": self.jog_command.id, "status": status, "error": error}
+        self.jog_command = None
+        self.jog_moving = False
+        self.cv.notify_all()
+
+    def _execute_jog(self, run):
+        with self.cv:
+            command = self.jog_command
+            cancelled = self.jog_cancel
+        sample = self._sample(fresh=True)
+        try:
+            reason = self._step_feedback_error(sample)
+            if reason:
+                raise ValueError(reason)
+            kind, target = command.motion(sample)
+            if self.mode == "simulation" and kind == "MovL":
+                joints = inverse(target)
+                if joints is None or not within_joint_limits(joints):
+                    raise ValueError("เป้าหมายอยู่นอกขอบเขตแขนจำลอง")
+        except ValueError as exc:
+            with self.cv:
+                self._complete_jog("failed", str(exc))
+            return
+        with self.cv:
+            run.wait()
+            if cancelled.is_set():
+                self._complete_jog("stopped")
+                return
+            self.jog_moving = True
+            if self.mode == "simulation":
+                self.simulated_position[:] = sample["pose"]
+                self.simulation_has_pose = True
+        try:
+            run.robot.move(kind, target, speed_percent=command.speed_pct, cancelled=cancelled)
+        finally:
+            with self.cv:
+                self.jog_moving = False
+                self.cv.wait_for(lambda: not self.jog_braking)
+        with self.cv:
+            run.wait()
+            if self.jog_brake_error:
+                raise RobotError(self.jog_brake_error)
+            self._complete_jog("stopped" if cancelled.is_set() else "completed")
 
     def _log(self, message):
         self.events.appendleft({"time": datetime.now(timezone.utc).isoformat(), "message": message})
@@ -314,28 +490,28 @@ class Station:
             raise ValueError("เลือกจุด P1 ถึง P17")
         self._start_run(point)
 
-    def _start_run(self, manual_point=None):
+    def _start_run(self, manual_point=None, *, jog_only=False):
         with self.cv:
             if self.closing or self.run or self.maintenance or self.quest_transition:
                 raise StateConflict("ระบบกำลังทำงานหรือกำลังหยุด")
             if manual_point and self.config["points"].get(manual_point) is None:
                 raise StateConflict(f"{manual_point} ยังไม่มีพิกัดที่บันทึก")
             if self.mode == "hardware":
-                if not manual_point:
+                if not manual_point and not jog_only:
                     missing = [name for name in TAUGHT_POINTS if self.config["points"].get(name) is None]
                     if missing:
                         raise StateConflict("กรอกพิกัดก่อนเริ่มใช้แขนกลจริง: " + ", ".join(missing))
-                robot = HardwareRobot(self.robot_ip, self.config["conveyor_do"], motion_only=bool(manual_point))
+                robot = HardwareRobot(self.robot_ip, self.config["conveyor_do"], motion_only=bool(manual_point or jog_only))
             else:
                 robot = SimulationRobot(self.simulated_position)
-            run = Run(robot, self.config, manual_point)
+            run = Run(robot, self.config, manual_point, jog_only=jog_only)
             self.run = run
-            self.phase = "manual" if manual_point else "starting"
+            self.phase = "manual" if manual_point or jog_only else "starting"
             self.error = None
             if manual_point:
                 self.manual_result = None
                 self._log(f"เคลื่อนไปจุดที่บันทึก · {manual_point}")
-            else:
+            elif not jog_only:
                 self._log("เริ่มระบบ · " + self.mode)
             run.worker = Thread(target=self._worker, args=(run,), name="station-worker")
             try:
@@ -647,6 +823,14 @@ class Station:
         terminal = "interrupted"
         try:
             run.wait()
+            if run.jog_only:
+                reason = self._step_feedback_error(self._sample(fresh=True))
+                if reason:
+                    with self.cv:
+                        self._complete_jog("failed", reason)
+                    return
+                if self.jog_cancel.is_set():
+                    return
             run.robot.open()
             with self.cv:
                 run.wait()
@@ -660,6 +844,8 @@ class Station:
                 run.robot.move("MovJ", run.config["points"][point], speed_percent=speed)
                 run.wait()
                 terminal = "completed"
+            elif run.jog_only:
+                self._execute_jog(run)
             else:
                 self._run_orders(run)
         except Interrupted:
@@ -676,6 +862,8 @@ class Station:
             except Exception as exc:
                 fault = f"{fault + ' · ' if fault else ''}Shutdown: {exc}"
             with self.cv:
+                if self.jog_command:
+                    self._complete_jog("failed" if fault else "stopped", fault)
                 if run.manual_point:
                     status = "stopped" if terminal == "interrupted" else terminal
                     if fault:
@@ -683,7 +871,7 @@ class Station:
                     self.manual_result = {"point": run.manual_point, "status": status}
                     message = {"completed": "ถึงจุดที่บันทึก", "stopped": "หยุดการเคลื่อนที่", "failed": fault}
                     self._log(f"{run.manual_point} · {message[status]}")
-                else:
+                elif not run.jog_only:
                     self.outputs = self._output_state(None if fault and self.mode == "hardware" else False)
                     self._finish(terminal, fault or "หยุดกลางออเดอร์ ตรวจสอบชิ้นงานและจุดหยิบถัดไป")
                     self._log(fault or "หยุดระบบแล้ว")
@@ -709,11 +897,21 @@ class Station:
         while True:
             with self.cv:
                 run.wait()
-                self.active = self.store.claim()
-                if self.active is None:
-                    self.cv.wait()
-                    continue
-                self.phase = "working"
+                jog = self.jog_command is not None
+                if not jog:
+                    self.active = self.store.claim()
+                    if self.active is None:
+                        self.cv.wait()
+                        continue
+                    self.phase = "working"
+                    self.twin_payload.begin(self.active["seq"])
+            if jog:
+                self._execute_jog(run)
+                with self.cv:
+                    run.wait()
+                    self.phase = "idle"
+                    self.cv.notify_all()
+                continue
             self._cycle(run, self.active)
             with self.cv:
                 run.wait()
@@ -723,6 +921,8 @@ class Station:
 
     def _finish(self, status, error=None):
         if self.active:
+            if status != "completed":
+                self.twin_payload.interrupt()
             oid = self.active["order_id"]
             publish = self.mode == "hardware" and self.active["source"] == "firebase"
             self.store.finish(self.active["seq"], status, error, publish=publish)
@@ -755,14 +955,26 @@ class Station:
     def _output_on(self, run, index, point, channel, seconds):
         self._step(run, index, f"DO{channel} ON · {seconds:g} s", point)
         try:
-            run.robot.output(channel, True)
+            try:
+                run.robot.output(channel, True)
+            except Exception:
+                if channel in (9, 10):
+                    with self.cv:
+                        self.twin_payload.uncertain(point, channel)
+                raise
             with self.cv:
                 self.outputs[channel] = True
+                if channel in (9, 10):
+                    self.twin_payload.pulse(point, channel, index)
+                else:
+                    self.twin_payload.belt(True)
             yield
         finally:
             run.robot.output(channel, False)
             with self.cv:
                 self.outputs[channel] = False
+                if channel == run.config["conveyor_do"]:
+                    self.twin_payload.belt(False)
                 self._log(f"{self.active['order_id']} · DO{channel} OFF")
 
     def _pulse(self, run, index, point, channel, seconds):
@@ -812,6 +1024,10 @@ class Station:
         self._move(run, last, "P13")
         self._move(run, last, "P17")
         self._move(run, last, "P16")
+        # A completed P16 move is the station's indication that the bow was applied.
+        with self.cv:
+            if run.config["points"]["P16"] is not None and not run.stop.is_set():
+                self.twin_payload.attach_bow()
         self._move(run, last, "P17", speed_percent=30)
         self._move(run, last, "P11")
         self._move(run, last, "P12", speed_percent=30)
@@ -1131,6 +1347,9 @@ class Store:
             self.db.execute("BEGIN IMMEDIATE")
             self.db.execute("CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, config TEXT NOT NULL)")
             self.db.execute("CREATE TABLE IF NOT EXISTS cursors (slot INTEGER PRIMARY KEY, position INTEGER NOT NULL)")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS twin_jog_receipts (
+                id TEXT PRIMARY KEY, space TEXT NOT NULL, axis TEXT NOT NULL, step INTEGER NOT NULL,
+                speed_pct INTEGER NOT NULL)""")
             defaults = initial_config()
             self.db.execute("INSERT OR IGNORE INTO settings VALUES(1, ?)", (json.dumps(defaults),))
             config = self.config()
@@ -1177,6 +1396,7 @@ class Store:
             self.db.execute("""CREATE TABLE IF NOT EXISTS firebase_finishes (
                 seq INTEGER PRIMARY KEY REFERENCES orders(seq)
             )""")
+            self.db.execute("CREATE INDEX IF NOT EXISTS orders_queued ON orders(seq) WHERE status='queued'")
             self.db.executemany("INSERT OR IGNORE INTO cursors VALUES(?, 0)", ((s,) for s in SLOT_POINTS))
             self.db.execute("""UPDATE orders SET status='interrupted',
                 error='Process ended during cycle. Check the last step and physical stock.'
@@ -1215,6 +1435,24 @@ class Store:
         with self.db:
             self.db.execute("UPDATE settings SET config=? WHERE id=1", (json.dumps(config),))
 
+    def import_simulation_reference(self, data_dir):
+        # Update points that still follow the previous import. A local simulator
+        # calibration (including a deliberately cleared point) takes precedence.
+        with self.db:
+            self.db.execute("CREATE TABLE IF NOT EXISTS simulation_reference (id INTEGER PRIMARY KEY, points TEXT NOT NULL)")
+            row = self.db.execute("SELECT points FROM simulation_reference WHERE id=1").fetchone()
+            previous = json.loads(row[0]) if row else initial_config()["points"]
+            reference = read_simulation_reference(data_dir, previous if row else None)
+            packaged = None if row else bundled_simulation_points()
+            config = self.config()
+            points = config["points"]
+            for name in TAUGHT_POINTS:
+                if points[name] == previous[name] or (packaged is not None and points[name] == packaged[name]):
+                    points[name] = reference[name]
+            points["P17"] = bow_transfer_pose(points)
+            self.db.execute("UPDATE settings SET config=? WHERE id=1", (json.dumps(config),))
+            self.db.execute("INSERT OR REPLACE INTO simulation_reference VALUES(1, ?)", (json.dumps(reference),))
+
     def enqueue(self, order, source):
         timestamp = self._firebase_timestamp(order, source)
         with self.db:
@@ -1243,6 +1481,9 @@ class Store:
                  "WHERE status IN ('completed','interrupted','failed') ORDER BY seq DESC LIMIT 40")
         return [self.summary(row) for row in self.db.execute("SELECT * FROM orders " + query)]
 
+    def has_queued(self):
+        return self.db.execute("SELECT 1 FROM orders WHERE status='queued' LIMIT 1").fetchone() is not None
+
     def claim(self):
         with self.db:
             row = self.db.execute("SELECT * FROM orders WHERE status='queued' ORDER BY seq LIMIT 1").fetchone()
@@ -1268,6 +1509,19 @@ class Store:
         row = self.db.execute("""SELECT seq, payload FROM firebase_finishes JOIN orders USING(seq)
                                  ORDER BY seq LIMIT 1""").fetchone()
         return (row["seq"], json.loads(row["payload"])) if row is not None else None
+
+    def jog_was_accepted(self, command):
+        row = self.db.execute("SELECT space,axis,step,speed_pct FROM twin_jog_receipts WHERE id=?",
+                              (command.id,)).fetchone()
+        if row is not None and tuple(row) != (command.space, command.axis, command.step, command.speed_pct):
+            raise StateConflict("ใช้รหัสคำสั่งซ้ำกับก้าวที่ต่างกัน")
+        return row is not None
+
+    def record_jog(self, command):
+        # Commit admission before any possible motion. A restarted process never replays an accepted step.
+        with self.db:
+            self.db.execute("INSERT INTO twin_jog_receipts VALUES (?,?,?,?,?)",
+                            (command.id, command.space, command.axis, command.step, command.speed_pct))
 
     def ack_firebase_finish(self, seq):
         with self.db:
@@ -1361,6 +1615,16 @@ def create_app(station, port, dist=DIST):
         return station.state()
 
     app.get("/api/robot/pose")(station.live_pose)
+    app.get("/api/robot/telemetry")(station.telemetry)
+
+    @app.post("/api/robot/jog-step", status_code=202)
+    def jog_step(data: dict = Depends(json_object)):
+        return station.jog_step(data)
+
+    @app.post("/api/robot/jog-stop")
+    def stop_jog_step(data: dict = Depends(json_object)):
+        station.stop_jog(data)
+        return {"ok": True}
 
     app.get("/api/maintenance/control")(maintenance_snapshot)
 
@@ -1465,6 +1729,30 @@ def main():
         raise SystemExit(f"The {mode} station is already running on another port.")
 
 
+def bundled_simulation_points():
+    points = json.loads((ROOT / "simulator_points.json").read_text(encoding="utf-8"))
+    return validate_config({**initial_config(), "points": points}, {})["points"]
+
+
+def read_simulation_reference(data_dir, last_import=None):
+    """Read taught geometry only, before starting the simulator's workers."""
+    hardware_file = data_dir / "hardware.sqlite3"
+    if hardware_file.is_file():
+        try:
+            uri = hardware_file.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+                row = db.execute("SELECT config FROM settings WHERE id=1").fetchone()
+            if row is None:
+                raise ValueError("hardware settings missing")
+            points = json.loads(row[0])["points"]
+            return validate_config({**initial_config(), "points": points}, initial_config()["points"])["points"]
+        except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+            print(f"Simulator using cached teaching: {exc}", flush=True)
+    if last_import is not None:
+        return last_import
+    return bundled_simulation_points()
+
+
 def serve_station(mode, port, robot_ip):
     data_dir = ROOT / "data"
     data_dir.mkdir(exist_ok=True)
@@ -1476,7 +1764,8 @@ def serve_station(mode, port, robot_ip):
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", port))
         port = listener.getsockname()[1]
-        station = Station(data_dir / f"{mode}.sqlite3", mode == "hardware", robot_ip, watch_quest=True)
+        station = Station(data_dir / f"{mode}.sqlite3", mode == "hardware", robot_ip,
+                          watch_quest=True, simulation_data_dir=data_dir if mode == "simulation" else None)
         try:
             config = uvicorn.Config(create_app(station, port), host="127.0.0.1", port=port,
                                     proxy_headers=False, access_log=False)

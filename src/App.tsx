@@ -1,13 +1,16 @@
-import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, ArrowUpRight, ClipboardList, Cpu, Gamepad2, Gem, LayoutDashboard, Menu, PanelLeftClose, PanelLeftOpen, Radio, Server, X } from 'lucide-react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { AlertTriangle, ArrowUpRight, Box, ClipboardList, Cpu, Gamepad2, Gem, LayoutDashboard, Menu, PanelLeftClose, PanelLeftOpen, Radio, Server, X } from 'lucide-react';
 import Operations from './Operations';
 import Maintenance from './Maintenance';
 import Setup from './Setup';
 import { useStation } from './useStation';
 import type { StationConfig } from './types';
 
+const DigitalTwin = lazy(() => import('./DigitalTwin'));
+
 const pages = [
   { id: 'control', label: 'ควบคุมงาน', title: 'ควบคุมสถานีหยิบอัญมณี', icon: LayoutDashboard },
+  { id: 'digital-twin', label: 'Digital twin', title: 'Digital twin', icon: Box },
   { id: 'logs', label: 'คิวและประวัติ', title: 'คิวและประวัติออเดอร์', icon: ClipboardList },
   { id: 'setup', label: 'ตั้งค่าสถานี', title: 'พิกัดและการตั้งค่าสถานี', icon: Cpu },
 ] as const;
@@ -30,6 +33,7 @@ export default function App() {
   const menu = useRef<HTMLButtonElement>(null);
   const hardware = state?.mode === 'hardware';
   const maintenance = page.id === 'maintenance';
+  const twin = page.id === 'digital-twin';
   const section = maintenance ? 'control' : page.id;
   const peerPort = hardware ? '8013' : '8014';
   const knownPort = (hardware && ['8014', '5173'].includes(location.port)) ||
@@ -89,13 +93,16 @@ export default function App() {
           {readError && <button className="font-bold underline" onClick={() => void refresh()}>เชื่อมต่ออีกครั้ง</button>}
         </div>}
         {state && <>
-          <div hidden={page.id === 'setup' || maintenance}><Operations state={state} online={online} page={page.id === 'logs' ? 'logs' : 'control'}
+          <div hidden={page.id === 'setup' || maintenance || twin}><Operations state={state} online={online} page={page.id === 'logs' ? 'logs' : 'control'}
             onCommand={action => mutate(action, {})} onSubmitOrder={(slots, orderId) => mutate('orders', { order_id: orderId, slots })} /></div>
           <div hidden={page.id !== 'setup'}><Setup state={state} online={online} visible={page.id === 'setup'}
             onMove={point => mutate('move', { point })} onStop={() => mutate('stop', {})}
             onSave={(config: StationConfig) => mutate('config', config, 'PUT')} /></div>
         </>}
         {maintenance && <Maintenance hardware={hardware} stationPhase={state?.phase ?? 'stopped'} online={online} />}
+        {twin && <Suspense fallback={<div role="status" className="panel p-5 text-sm text-slate-600">กำลังโหลด Digital twin…</div>}>
+          <DigitalTwin state={state} online={online} />
+        </Suspense>}
       </main>
     </div>
   </div>;

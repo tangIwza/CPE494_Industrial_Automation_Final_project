@@ -73,7 +73,9 @@ class DashboardHTTPTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_live_hardware_pose_while_disarmed_clears_on_lost_feedback(self):
         self.use_mock_hardware()
-        with patch("backend.read_feedback_pose", side_effect=[(115, 62, -3, 74), TimeoutError()]) as read:
+        frame = {"pose": (115, 62, -3, 74), "joints": (1, 2, 3, 4), "timer": 100, "robot_mode": 5,
+                 "digital_outputs": 0}
+        with patch("backend.read_feedback", side_effect=[frame, TimeoutError()]) as read:
             with patch("backend.monotonic", return_value=10):
                 _, data = await self.request("GET", "/api/robot/pose")
                 self.assertEqual(json.loads(data), {"mode": "hardware", "status": "live", "pose": [115, 62, -3, 74]})

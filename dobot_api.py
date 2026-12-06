@@ -22,7 +22,7 @@ class CoordinateFrameError(RobotError):
     """The reported position uses a different frame from the station's waypoints."""
 
 
-def read_feedback_pose(ip):
+def read_feedback(ip):
     """Read one new MG400 feedback frame without opening a command channel."""
     deadline = time.monotonic() + 0.65
     frame = bytearray()
@@ -42,10 +42,17 @@ def read_feedback_pose(ip):
         raise RobotError("Invalid MG400 feedback frame")
     if frame[1012] or frame[1013]:
         raise CoordinateFrameError("Select User 0 / Tool 0 to capture a station waypoint")
+    joints = struct.unpack_from("<4d", frame, 432)
     pose = struct.unpack_from("<4d", frame, 624)
-    if not all(math.isfinite(value) for value in pose):
+    if not all(math.isfinite(value) for value in (*pose, *joints)):
         raise RobotError("Invalid measured MG400 coordinates")
-    return pose
+    return {"pose": pose, "joints": joints, "timer": struct.unpack_from("<Q", frame, 32)[0],
+            "robot_mode": struct.unpack_from("<Q", frame, 24)[0],
+            "digital_outputs": struct.unpack_from("<Q", frame, 16)[0]}
+
+
+def read_feedback_pose(ip):
+    return read_feedback(ip)["pose"]
 
 
 class DobotConnection:
@@ -95,15 +102,15 @@ class DobotConnection:
 
 class DobotMotion(DobotConnection):
     def queue_move(self, kind, pose, speed_percent=None, *, blend_percent=None, timeout=2):
-        if kind not in ("MovJ", "MovL"):
-            raise ValueError("Motion must be MovJ or MovL")
+        if kind not in ("MovJ", "MovL", "JointMovJ"):
+            raise ValueError("Unsupported motion command")
         if len(pose) != 4 or any(type(v) not in (int, float) or not math.isfinite(v) for v in pose):
             raise ValueError("A pose must contain four finite numbers (X, Y, Z, R)")
         arguments = [f"{v:.6f}" for v in pose]
         if speed_percent is not None:
             if type(speed_percent) is not int or not 1 <= speed_percent <= 100:
                 raise ValueError("Move speed must be 1–100")
-            parameter = "SpeedJ" if kind == "MovJ" else "SpeedL"
+            parameter = "SpeedL" if kind == "MovL" else "SpeedJ"
             arguments.append(f"{parameter}={speed_percent}")
         if blend_percent is not None:
             if type(blend_percent) is not int or not 0 <= blend_percent <= 100:
@@ -240,6 +247,10 @@ class HardwareRobot:
         """Clear planned maintenance motion and confirm the arm is enabled and idle."""
         if not self._maintenance:
             raise RobotError("Only maintenance increments can be cancelled")
+        self.cancel_step()
+
+    def cancel_step(self):
+        """Interrupt the active motion, leaving enabled-idle confirmed before reuse."""
         try:
             with self._gate:
                 self._check_ready()

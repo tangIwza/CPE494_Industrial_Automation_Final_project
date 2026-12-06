@@ -173,6 +173,31 @@ class StationTests(unittest.TestCase):
         self.assertEqual(state["history"][0]["point"], "P13")
         self.assertEqual(state["outputs"], {9: False, 10: False, 6: False})
 
+    def test_bag_bow_is_only_visible_after_p16_move_returns(self):
+        seen = []
+        def inspect_move(kind, target):
+            if list(target) in (pose("P16"), pose("P17")):
+                seen.append((list(target), self.station.twin_payload.snapshot()["bow_on_bag"]))
+        self.on_move = inspect_move
+        self.submit("BOW-ON-BAG", [1])
+        self.station.start()
+        self.wait_state(lambda s: s["history"])
+        self.assertEqual(seen, [(pose("P17"), False), (pose("P16"), False), (pose("P17"), True)])
+        payload = self.station.twin_payload.snapshot()
+        self.assertEqual(payload["bow"], "P15")
+        self.assertTrue(payload["bow_on_bag"])
+
+    def test_p16_move_interrupted_before_arrival_leaves_bag_undecorated(self):
+        def stop_at_p16(kind, target):
+            if list(target) == pose("P16"):
+                self.station.stop()
+        self.on_move = stop_at_p16
+        self.submit("BOW-INTERRUPTED", [1])
+        self.station.start()
+        state = self.wait_state(lambda s: s["history"])
+        self.assertEqual(state["history"][0]["status"], "interrupted")
+        self.assertFalse(self.station.twin_payload.snapshot()["bow_on_bag"])
+
     def test_quick_bow_return_waits_for_conveyor_before_completing(self):
         waiting, expire = threading.Event(), threading.Event()
 
