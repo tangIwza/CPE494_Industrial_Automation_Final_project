@@ -30,9 +30,11 @@ import uvicorn
 if __package__:
     from .dobot_api import DASHBOARD_PORT, MOTION_PORT, CoordinateFrameError, HardwareRobot, RobotError, read_feedback_pose
     from .maintenance_robot import LEASE, QUEST_FUTURE_MS, PhysicalMaintenance
+    from .quest_headset import quest_stop_observation, run_quest_supervisor
 else:
     from dobot_api import DASHBOARD_PORT, MOTION_PORT, CoordinateFrameError, HardwareRobot, RobotError, read_feedback_pose
     from maintenance_robot import LEASE, QUEST_FUTURE_MS, PhysicalMaintenance
+    from quest_headset import quest_stop_observation, run_quest_supervisor
 
 # MG400 controller on the robot LAN. The web dashboard listens on localhost.
 ROBOT_IP = "192.168.1.6"
@@ -145,6 +147,7 @@ class Run:
         self.config = config
         self.manual_point = manual_point
         self.connected = False
+        self.order_read = Lock()
         self.stop = Event()
         self.worker = None
 
@@ -154,7 +157,7 @@ class Run:
 
 
 class Station:
-    def __init__(self, db_path, hardware=False, robot_ip=ROBOT_IP):
+    def __init__(self, db_path, hardware=False, robot_ip=ROBOT_IP, *, watch_quest=False):
         self.store = Store(db_path)
         self.mode = "hardware" if hardware else "simulation"
         self.robot_ip = robot_ip
@@ -168,6 +171,17 @@ class Station:
         self.maintenance_id = None
         self.maintenance_worker = None
         self.maintenance_result = None
+        self.maintenance_owner = None
+        # Old browser stop requests must not match a new session after a restart.
+        self.quest_generation = uuid4().int >> 84
+        self.quest_message = None
+        self.quest_admitted_ms = None
+        self.quest_transition = False
+        self.stop_epoch = 0
+        self.quest_was_running = False
+        self.resume_after_quest = None
+        self.quest_shutdown = Event()
+        self.quest_worker = None
         self.closing = False
         self.phase = "stopped"
         self.error = None
@@ -181,6 +195,10 @@ class Station:
         if hardware and FIREBASE_BASE:
             self.finish_worker = Thread(target=self._publish_finishes, name="firebase-finishes", daemon=True)
             self.finish_worker.start()
+        if hardware and watch_quest and MAINTENANCE_URL:
+            self.quest_worker = Thread(target=run_quest_supervisor, args=(self, self.quest_shutdown),
+                                       name="quest-mode", daemon=True)
+            self.quest_worker.start()
 
     def _output_state(self, value):
         return dict.fromkeys((9, 10, self.config["conveyor_do"]), value)
@@ -233,6 +251,7 @@ class Station:
     def state(self):
         with self.cv:
             return {"mode": self.mode, "phase": self.phase, "running": self.phase in ("idle", "working"),
+                    "maintenance_owner": self.maintenance_owner,
                     "robot": {"ip": self.robot_ip, "dashboard_port": DASHBOARD_PORT,
                              "motion_port": MOTION_PORT,
                              "connected": self.mode == "hardware" and bool(
@@ -247,7 +266,7 @@ class Station:
 
     def configure(self, data):
         with self.cv:
-            if self.run or self.maintenance:
+            if self.run or self.maintenance or self.quest_transition:
                 raise StateConflict("หยุดระบบก่อนแก้ไขการตั้งค่า")
             config = validate_config(data, self.config["points"])
             self.store.save_config(config)
@@ -280,7 +299,7 @@ class Station:
 
     def _start_run(self, manual_point=None):
         with self.cv:
-            if self.closing or self.run or self.maintenance:
+            if self.closing or self.run or self.maintenance or self.quest_transition:
                 raise StateConflict("ระบบกำลังทำงานหรือกำลังหยุด")
             if manual_point and self.config["points"].get(manual_point) is None:
                 raise StateConflict(f"{manual_point} ยังไม่มีพิกัดที่บันทึก")
@@ -315,6 +334,8 @@ class Station:
             status = self.maintenance.status() if self.maintenance else self.maintenance_result or {}
             home = status.get("home") if self.maintenance else self.config["points"].get("P13")
             return {"active": self.maintenance is not None, "phase": status.get("phase", "stopped"),
+                    "owner": self.maintenance_owner, "quest_message": self.quest_message,
+                    "quest_generation": self.quest_generation if self.maintenance_owner == "quest" else None,
                     "source": status.get("source"), "pose": status.get("pose"), "home_pose": home,
                     "suction": status.get("suction"), "message": status.get("message") or None,
                     "neutral_seen": status.get("neutral_seen", False), "accepted_mode": status.get("accepted_mode"),
@@ -324,7 +345,167 @@ class Station:
                     "moves_sent": status.get("moves_sent", 0), "last_target": status.get("last_target"),
                     "error": status.get("message") if status.get("phase") == "fault" else None}
 
+    def quest_sample(self):
+        return maintenance_snapshot(physical=True)
+
+    def quest_order_status(self):
+        if LATEST_URL:
+            order = read_firebase_json(LATEST_URL, timeout=0.65, limit=MAX_RESPONSE_BYTES)
+            if isinstance(order, dict) and order.get("status") in ("paid", "finish"):
+                return order["status"]
+        return None
+
+    def quest_stop_epoch(self):
+        with self.cv:
+            return self.stop_epoch
+
+    def set_quest_message(self, text):
+        with self.cv:
+            self.quest_message = text
+
+    def quest_session_id(self):
+        with self.cv:
+            return self.maintenance_id if self.maintenance_owner == "quest" else None
+
+    def _check_quest_entry(self, run, epoch, valid_until):
+        # Called with cv held before and after every wait outside the station lock.
+        if (self.closing or self.mode != "hardware" or epoch != self.stop_epoch
+                or self.run is not run or self.maintenance or self.error
+                or self.phase not in ("idle", "stopped")
+                or (run and (run.manual_point or run.stop.is_set()))):
+            raise StateConflict("สถานียังไม่พร้อมสลับไปควบคุมด้วย Quest")
+        if valid_until is not None and monotonic() >= valid_until:
+            raise StateConflict("คำสั่งเปลี่ยนโหมดจาก Quest หมดอายุ")
+        if self.active or self.store.orders(True):
+            raise StateConflict("กำลังทำออเดอร์หรือมีออเดอร์รอในคิว")
+        if not MAINTENANCE_URL or self.config["points"].get("P13") is None:
+            raise StateConflict("ตรวจ URL ของ Quest และจุด Home P13 ก่อนเข้า Maintenance")
+
+    def _require_finished_order(self):
+        if self.quest_order_status() != "finish":
+            raise StateConflict("เข้า Maintenance ได้เมื่อออเดอร์ล่าสุดใน Firebase เป็น finish")
+
+    def arm_quest(self, valid_until=None, *, expected_epoch=None):
+        with self.cv:
+            run = self.run
+            epoch = self.stop_epoch if expected_epoch is None else expected_epoch
+            if self.quest_transition:
+                raise StateConflict("กำลังเปลี่ยนโหมดสถานี")
+            self._check_quest_entry(run, epoch, valid_until)
+            self.quest_transition = True
+        paused = granted = False
+        admitted_ms = None
+        try:
+            if run:
+                # Finish any poll already reading an order before checking the latest
+                # status. Its queue insertion and our decision must be ordered.
+                if not run.order_read.acquire(timeout=0.65):
+                    raise StateConflict("สถานีกำลังอ่านออเดอร์จาก Firebase")
+                try:
+                    self._require_finished_order()
+                    with self.cv:
+                        self._check_quest_entry(run, epoch, valid_until)
+                        run.stop.set()
+                        self.phase = "stopping"
+                        paused = True
+                        self.cv.notify_all()
+                finally:
+                    run.order_read.release()
+                with self.cv:
+                    closed = self.cv.wait_for(lambda: self.run is not run or self.stop_epoch != epoch, 4)
+                    if not closed:
+                        raise StateConflict("ยังไม่ได้รับการยืนยันว่าปิดการควบคุมออเดอร์แล้ว")
+                    self._check_quest_entry(None, epoch, valid_until)
+            self._require_finished_order()
+            if valid_until is not None:
+                sample = self.quest_sample()
+                observation = quest_stop_observation(sample)
+                if paused and observation is not None:
+                    stamp, reason = observation
+                    if self._fresh_quest_stop(stamp):
+                        with self.cv:
+                            if epoch == self.stop_epoch and not self.closing:
+                                self.phase, self.error = "fault", reason
+                                self._log(reason)
+                        raise StateConflict(reason)
+                control = sample.get("control")
+                if (sample.get("status") != "ready" or sample.get("input_format") != "quest_sticks"
+                        or sample.get("quest_y") is not True or not isinstance(control, dict)
+                        or control.get("estop") is not False):
+                    raise StateConflict("รอสัญญาณสดจาก Quest ที่เปิด Y ก่อนเข้า Maintenance")
+                admitted_ms = control.get("timestamp_ms")
+            with self.cv:
+                self._check_quest_entry(None, epoch, valid_until)
+                token = self._arm_maintenance("firebase", headset_owned=True)
+                self.quest_admitted_ms = admitted_ms
+                self.quest_was_running = paused
+                self.resume_after_quest = None
+                self.quest_transition = False
+                granted = True
+                return token
+        finally:
+            with self.cv:
+                if not granted:
+                    self.quest_transition = False
+                # A changed order during shutdown cancels admission. Preserve the
+                # previous order mode unless an operator stopped it or closing failed.
+                if (paused and not granted and self.stop_epoch == epoch and not self.closing
+                        and self.phase == "stopped" and not self.error and self.run is None and not self.maintenance):
+                    self._start_run()
+                self.cv.notify_all()
+
+    def release_quest(self, token, *, resume_orders=False):
+        with self.cv:
+            if self.maintenance_owner != "quest" or self.maintenance_id != token:
+                raise StateConflict("เซสชัน Quest นี้สิ้นสุดแล้ว")
+            session = self.maintenance
+            if session.ending.is_set():
+                if not resume_orders:
+                    self.resume_after_quest = False
+                return
+            self.resume_after_quest = resume_orders
+            session.stop("จบการควบคุมด้วย Quest")
+
+    @staticmethod
+    def _fresh_quest_stop(timestamp_ms):
+        return (type(timestamp_ms) is int
+                and -QUEST_FUTURE_MS <= time_ns() // 1_000_000 - timestamp_ms < LEASE * 1000)
+
+    def fault_quest(self, token, timestamp_ms, reason):
+        # The mode watcher and motion driver can see different Firebase frames.
+        # A safety stop seen by either reader applies only to its own session.
+        with self.cv:
+            if self.maintenance_owner != "quest" or self.maintenance_id != token:
+                return
+            session = self.maintenance
+            if not self._fresh_quest_stop(timestamp_ms):
+                return
+            # A newer capture from the same headset supersedes the healthy frame
+            # that granted ownership, regardless of its bounded clock offset.
+            if self.quest_admitted_ms is not None:
+                if timestamp_ms <= self.quest_admitted_ms:
+                    return
+            elif timestamp_ms < session.start_ms + QUEST_FUTURE_MS:
+                return
+            self.resume_after_quest = False
+            self.error = reason
+            session.stop(reason)
+
+    def stop_quest_from_web(self, generation):
+        with self.cv:
+            if self.maintenance_owner != "quest" or self.quest_generation != generation:
+                raise StateConflict("เซสชัน Quest นี้สิ้นสุดแล้ว")
+            self.stop_epoch += 1
+            self.cv.notify_all()
+            self.release_quest(self.maintenance_id)
+
     def arm_maintenance(self, source):
+        with self.cv:
+            if self.quest_transition:
+                raise StateConflict("กำลังเปลี่ยนโหมดสถานี")
+            return self._arm_maintenance(source, headset_owned=False)
+
+    def _arm_maintenance(self, source, *, headset_owned):
         if source not in ("local", "firebase"):
             raise ValueError("เลือกจอยบนเว็บหรือ Firebase")
         with self.cv:
@@ -338,8 +519,8 @@ class Station:
             if home_pose is None:
                 raise StateConflict("บันทึกพิกัด Home ที่ P13 ก่อนเปิด Maintenance")
             robot = HardwareRobot(self.robot_ip, self.config["conveyor_do"], maintenance=True)
-            session = PhysicalMaintenance(robot, lambda: maintenance_snapshot(physical=True),
-                                          source=source, home_pose=tuple(home_pose))
+            session = PhysicalMaintenance(robot, self.quest_sample,
+                                          source=source, home_pose=tuple(home_pose), headset_owned=headset_owned)
             token = uuid4().hex
             worker = Thread(target=self._run_maintenance, args=(session,), name="physical-maintenance")
             self.maintenance = session
@@ -350,6 +531,10 @@ class Station:
             except RuntimeError:
                 self.maintenance = self.maintenance_id = self.maintenance_worker = None
                 raise
+            self.maintenance_owner = "quest" if headset_owned else "web"
+            if headset_owned:
+                self.quest_generation += 1
+                self.quest_message = None
             self.phase = "maintenance"
             self.error = None
             self._log(f"เปิด Maintenance · {source}")
@@ -362,11 +547,28 @@ class Station:
         except Exception as exc:
             result = {**session.status(), "phase": "fault", "message": str(exc) or type(exc).__name__}
         with self.cv:
+            if self.error and result["phase"] != "fault":
+                # A supervisor fault can arrive as the driver confirms a clean close.
+                result = {**result, "phase": "fault", "message": self.error}
             self.maintenance_result = result
             self.error = result.get("message") if result["phase"] == "fault" else None
             self.phase = "fault" if self.error else "stopped"
             self._log(result.get("message") or "ปิด Maintenance แล้ว")
+            if self.maintenance_owner == "quest":
+                self.quest_message = result.get("message")
+            # The driver's own poll may observe Y OFF before the supervisor.
+            # An explicit Stop takes precedence over that clean release.
+            requested = self.resume_after_quest
+            if requested is None:
+                requested = result.get("quest_requested_exit", False)
+            resume = self.quest_was_running and requested and result["phase"] == "stopped" and not self.closing
             self.maintenance = self.maintenance_id = self.maintenance_worker = None
+            self.maintenance_owner = None
+            self.quest_admitted_ms = None
+            self.quest_was_running = False
+            self.resume_after_quest = None
+            if resume:
+                self._start_run()
             self.cv.notify_all()
 
     def maintenance_session(self, token, source=None):
@@ -379,6 +581,9 @@ class Station:
 
     def stop(self):
         with self.cv:
+            self.stop_epoch += 1
+            self.resume_after_quest = False
+            self.cv.notify_all()
             run = self.run
             session = self.maintenance
             if not run and not session:
@@ -396,14 +601,17 @@ class Station:
     def _poll(self, run):
         while not run.stop.is_set():
             try:
-                order = fetch_latest()
-                with self.cv:
+                with run.order_read:
                     if run.stop.is_set():
                         return
-                    if order:
-                        self._enqueue(order, "firebase")
-                        self.firebase["last_seen"] = order["order_id"]
-                    self.firebase["status"] = "เชื่อมต่อแล้ว" if order else "รอออเดอร์ paid"
+                    order = fetch_latest()
+                    with self.cv:
+                        if run.stop.is_set():
+                            return
+                        if order:
+                            self._enqueue(order, "firebase")
+                            self.firebase["last_seen"] = order["order_id"]
+                        self.firebase["status"] = "เชื่อมต่อแล้ว" if order else "รอออเดอร์ paid"
             except (OSError, ValueError, RecursionError) as exc:
                 with self.cv:
                     if run.stop.is_set():
@@ -466,6 +674,7 @@ class Station:
         with self.cv:
             run.wait()
             self.phase = "idle"
+            self.cv.notify_all()
             self.outputs = self._output_state(False)
             if not run.config["firebase_enabled"]:
                 self.firebase["status"] = "ปิดการรับ"
@@ -487,6 +696,7 @@ class Station:
                 run.wait()
                 self._finish("completed")
                 self.phase = "idle"
+                self.cv.notify_all()
 
     def _finish(self, status, error=None):
         if self.active:
@@ -591,6 +801,7 @@ class Station:
     def close(self):
         with self.cv:
             self.closing = True
+            self.quest_shutdown.set()
             self.cv.notify_all()
             run = self.run
             maintenance_worker = self.maintenance_worker
@@ -603,6 +814,8 @@ class Station:
                 maintenance_worker.join()
             if self.finish_worker:
                 self.finish_worker.join()
+            if self.quest_worker:
+                self.quest_worker.join()
             with self.cv:
                 self.store.db.close()
 
@@ -810,7 +1023,12 @@ def maintenance_snapshot(physical: bool = False):
             return {**snapshot, "status": "clock_ahead"}
     max_age_ms = round(1000 * LEASE) if physical else CONTROL_MAX_AGE_MS
     if age_ms < max_age_ms and not tracked and not control["estop"]:
-        return {**snapshot, "status": "untracked", "age_ms": max(age_ms, 0), "max_age_ms": max_age_ms}
+        return {**snapshot, "status": "untracked", "timestamp_ms": control["timestamp_ms"],
+                "age_ms": max(age_ms, 0), "max_age_ms": max_age_ms}
+    if physical and age_ms < max_age_ms and snapshot.get("input_format") == "quest_sticks":
+        y = payload["left"].get("btn_y")
+        if type(y) is bool:
+            snapshot["quest_y"] = y
     return {**snapshot, "status": "stale" if age_ms >= max_age_ms else "ready",
             "control": control, "age_ms": max(0, age_ms), "max_age_ms": max_age_ms}
 
@@ -1125,6 +1343,13 @@ def create_app(station, port, dist=DIST):
         station.maintenance_session(data.get("session_id")).stop(reason or "หยุด Maintenance แล้ว")
         return {"ok": True}
 
+    @app.post("/api/maintenance/stop-quest")
+    def stop_headset_session(data: dict = Depends(json_object)):
+        if set(data) != {"quest_generation"} or type(data["quest_generation"]) is not int:
+            raise ValueError("ส่งหมายเลขเซสชัน Quest ที่กำลังควบคุม")
+        station.stop_quest_from_web(data["quest_generation"])
+        return {"ok": True}
+
     @app.post("/api/orders", status_code=201)
     def add_order(data: dict = Depends(json_object)):
         return {"order_id": station.manual_order(data)}
@@ -1197,13 +1422,14 @@ def serve_station(mode, port, robot_ip):
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", port))
         port = listener.getsockname()[1]
-        station = Station(data_dir / f"{mode}.sqlite3", mode == "hardware", robot_ip)
+        station = Station(data_dir / f"{mode}.sqlite3", mode == "hardware", robot_ip, watch_quest=True)
         try:
             config = uvicorn.Config(create_app(station, port), host="127.0.0.1", port=port,
                                     proxy_headers=False, access_log=False)
             print(f"Gem Station [{mode}]  http://127.0.0.1:{port}  (Ctrl+C to exit)", flush=True)
             if mode == "hardware":
-                print(f"MG400 {robot_ip} | dashboard/DO TCP {DASHBOARD_PORT} | motion TCP {MOTION_PORT}. Press Start in the dashboard to connect.", flush=True)
+                print(f"MG400 {robot_ip} | dashboard/DO TCP {DASHBOARD_PORT} | motion TCP {MOTION_PORT}. "
+                      "Start orders on the dashboard or enable Quest maintenance with left Y after the order finishes.", flush=True)
             server = uvicorn.Server(config)
             server.run(sockets=[listener])
         except KeyboardInterrupt:

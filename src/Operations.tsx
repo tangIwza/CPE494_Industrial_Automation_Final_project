@@ -16,12 +16,12 @@ interface OperationsProps {
 }
 
 const slots = [
-  { name: 'Ruby / Rose', points: 'P1 / P2', color: 'bg-rose-100 text-rose-700', accent: 'border-l-rose-500' },
-  { name: 'Emerald', points: 'P3 / P4', color: 'bg-emerald-100 text-emerald-700', accent: 'border-l-emerald-500' },
-  { name: 'Sapphire / Aquamarine', points: 'P5 / P6', color: 'bg-blue-100 text-blue-700', accent: 'border-l-blue-500' },
-  { name: 'Amber / Topaz', points: 'P7', color: 'bg-amber-100 text-amber-800', accent: 'border-l-amber-400' },
-  { name: 'Amethyst', points: 'P8', color: 'bg-purple-100 text-purple-700', accent: 'border-l-purple-500' },
-  { name: 'Diamond', points: 'P9', color: 'bg-cyan-100 text-cyan-800', accent: 'border-l-cyan-500' },
+  { name: 'Sapphire กลม', points: 'P1 / P2', color: 'bg-blue-100 text-blue-700', accent: 'border-l-blue-500' },
+  { name: 'Emerald เขียว', points: 'P3 / P4', color: 'bg-emerald-100 text-emerald-700', accent: 'border-l-emerald-500' },
+  { name: 'Ruby กลม', points: 'P5 / P6', color: 'bg-rose-100 text-rose-700', accent: 'border-l-rose-500' },
+  { name: 'Sapphire Round', points: 'P7', color: 'bg-blue-100 text-blue-700', accent: 'border-l-blue-500' },
+  { name: 'Ruby Round', points: 'P8', color: 'bg-rose-100 text-rose-700', accent: 'border-l-rose-500' },
+  { name: 'Emerald Round', points: 'P9', color: 'bg-emerald-100 text-emerald-700', accent: 'border-l-emerald-500' },
 ];
 
 const phaseText: Record<string, string> = {

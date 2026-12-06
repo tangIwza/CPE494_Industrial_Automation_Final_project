@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createElement } from 'react';
 import { renderToString } from 'react-dom/server';
-import { isUrgentLocalInput, questFeedRequiresStop, useMaintenanceHardware } from '../src/useMaintenanceHardware.ts';
+import { isUrgentLocalInput, useMaintenanceHardware } from '../src/useMaintenanceHardware.ts';
 
 const zero = { x: 0, y: 0, z: 0, r: 0 };
 const center = { mode: 'jog', clutch: true, home: false, estop: false, jog: zero };
@@ -10,64 +10,21 @@ const right = { ...center, jog: { ...zero, x: 1 } };
 const left = { ...center, jog: { ...zero, x: -1 } };
 const almostCenter = { ...center, jog: { ...zero, x: 0.08 } };
 
-test('preview waits on transient Quest samples while E-stop and invalid tracking end the session', () => {
-  const released = { ...center, clutch: false };
-  for (const status of ['loading', 'empty', 'unavailable', 'stale', 'clock_ahead']) {
-    for (const sample of [null, right, released]) {
-      assert.equal(questFeedRequiresStop(status, sample), false);
-    }
-  }
-  assert.equal(questFeedRequiresStop('ready', released), false);
-  assert.equal(questFeedRequiresStop('ready', right), false);
-  for (const status of ['untracked', 'invalid', 'unconfigured']) {
-    assert.equal(questFeedRequiresStop(status, null), true);
-  }
-  for (const status of ['ready', 'stale']) {
-    assert.equal(questFeedRequiresStop(status, { ...released, estop: true }), true);
-  }
-});
-
-test('one Firebase Start orders both permit acknowledgements and Stop cancels an in-flight grant', async t => {
+test('Firebase monitor cannot acquire a browser lease or send controller inputs', async t => {
   t.after(() => { delete globalThis.document; });
   globalThis.document = { hidden: false };
-  const posts = [];
-  const ok = body => ({ ok: true, json: async () => body });
-  let releasedAck;
-  t.mock.method(globalThis, 'fetch', async (url, options) => {
-    const args = JSON.parse(options.body);
-    const path = url.split('/').pop();
-    posts.push([path, args.held, args.seq]);
-    if (path === 'arm') return ok({ session_id: 'firebase-owner' });
-    assert.equal(args.session_id, 'firebase-owner');
-    if (path === 'permit' && args.seq === 1) {
-      return new Promise(resolve => { releasedAck = () => resolve(ok({ ok: true })); });
-    }
-    return ok({ ok: true });
-  });
+  const fetch = t.mock.method(globalThis, 'fetch', () => { throw new Error('unexpected write'); });
   let hardware;
-  function Controller() {
+  function Monitor() {
     hardware = useMaintenanceHardware(true, true, 'firebase');
     return null;
   }
-  renderToString(createElement(Controller));
-  assert.deepEqual(posts, []);
-  const arm = hardware.arm();
+  renderToString(createElement(Monitor));
   await hardware.arm();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(posts, [['arm', undefined, undefined], ['permit', false, 1]]);
-  releasedAck();
-  await arm;
-  assert.deepEqual(posts.at(-1), ['permit', true, 2]);
+  hardware.input({ ...right, seq: 1 });
   hardware.disarm();
-  assert.deepEqual(posts.slice(-2), [['permit', false, 3], ['disarm', undefined, undefined]]);
-
-  posts.length = 0;
-  const next = hardware.arm();
-  await new Promise(resolve => setImmediate(resolve));
-  hardware.disarm();
-  releasedAck();
-  await next;
-  assert.deepEqual(posts, [['arm', undefined, undefined], ['permit', false, 1], ['disarm', undefined, undefined]]);
+  await hardware.stopQuest(); // No observed active headset session.
+  assert.equal(fetch.mock.callCount(), 0);
 });
 
 test('centering a moving stick bypasses outstanding writes once, then steering waits', () => {

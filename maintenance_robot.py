@@ -104,12 +104,16 @@ def checked_pose(values):
 
 
 class PhysicalMaintenance:
-    def __init__(self, robot, read_remote, *, source, home_pose=None):
+    def __init__(self, robot, read_remote, *, source, home_pose=None, headset_owned=False):
         if source not in ("local", "firebase"):
             raise ValueError("เลือกแหล่งจอยก่อนเปิด Maintenance")
+        if headset_owned and source != "firebase":
+            raise ValueError("สิทธิ์ของ Quest ใช้กับจอย Firebase เท่านั้น")
         self.robot = robot
         self.read_remote = read_remote
         self.source = source
+        self.headset_owned = headset_owned
+        self.quest_requested_exit = False
         self.home = None if home_pose is None else checked_pose(home_pose)
         self.cv = Condition()
         self.ending = Event()
@@ -153,10 +157,13 @@ class PhysicalMaintenance:
                 phase, message = "waiting_feed", self.feed_wait_reason
             elif phase == "ready" and not self.error:
                 if self.source == "firebase" and not self.permitted:
-                    message = "รอเปิดสิทธิ์จอย Quest บนเว็บ"
+                    message = "รอเฟรมใหม่จาก Quest" if self.headset_owned else "รอเปิดสิทธิ์จอย Quest บนเว็บ"
                 elif not self.neutral_seen:
-                    message = ("รอจอยบนเว็บส่งค่ากลางโดยปิด Grip" if self.source == "local"
-                               else "คืนก้าน Quest ตรงกลาง ปล่อย Grip ซ้ายและไกขวา")
+                    if self.headset_owned:
+                        message = "เปิด Y บน Quest แล้วคืนก้านทั้งสองตรงกลาง ปล่อย Grip ซ้ายและไกขวา"
+                    else:
+                        message = ("รอจอยบนเว็บส่งค่ากลางโดยปิด Grip" if self.source == "local"
+                                   else "คืนก้าน Quest ตรงกลาง ปล่อย Grip ซ้ายและไกขวา")
                 elif self.raw_sticks:
                     message = "จอยพร้อมแล้ว · เอียงก้านเพื่อ Jog คืนก้านเข้ากลางเพื่อหยุด"
                 elif self.command and not self.command["clutch"]:
@@ -170,7 +177,9 @@ class PhysicalMaintenance:
                 elif (self.command and self.command["mode"] == "jog" and not jog_velocity(self.command["jog"])[1]
                       and not self.command["home"] and not self.remote_home):
                     message = "รับ Grip แล้ว · รอทิศทาง Jog"
-            return {"phase": phase, "source": self.source, "pose": self.pose, "home": self.home,
+            return {"phase": phase, "source": self.source, "headset_owned": self.headset_owned,
+                    "quest_requested_exit": self.quest_requested_exit and not self.error,
+                    "pose": self.pose, "home": self.home,
                     "suction": self.suction, "message": message, "neutral_seen": self.neutral_seen,
                     "accepted_mode": self.command["mode"] if self.command else None,
                     "accepted_clutch": self.command["clutch"] if self.command else None,
@@ -219,9 +228,14 @@ class PhysicalMaintenance:
         self.cv.notify_all()
 
     def _wait_for_feed(self, status):
+        if self.ending.is_set():
+            return
+        if self.headset_owned:
+            self._finish(f"สิ้นสุดการควบคุมจากแว่น · {FEED_WAIT_MESSAGES[status]}")
+            return
         # The operator still owns the session. Revoke only the remote motion
         # command, and clear Home, Hand and queued Jog destinations on entry.
-        if self.ending.is_set() or not self.permitted:
+        if not self.permitted:
             return
         already_waiting = self.feed_wait_reason is not None
         self.feed_wait_reason = FEED_WAIT_MESSAGES[status]
@@ -248,6 +262,8 @@ class PhysicalMaintenance:
             self._finish("คำสั่งจอยหมดอายุ", fault=True)
 
     def permit(self, held, seq):
+        if self.headset_owned:
+            raise ValueError("เซสชันนี้รับสิทธิ์ควบคุมจากแว่น Quest")
         if self.source != "firebase" or type(held) is not bool or type(seq) is not int or seq < 0:
             raise ValueError("สิทธิ์ Grip ไม่ตรงกับแหล่งจอย")
         with self.cv:
@@ -277,23 +293,27 @@ class PhysicalMaintenance:
             raise ValueError("เซสชันนี้รับค่าจอยจาก Firebase")
         self._accept(control)
 
-    def _accept(self, control, *, raw_sticks=False):
+    def _accept(self, control, *, raw_sticks=False, quest_y=None):
         with self.cv:
             if self.ending.is_set():
                 return
             if control["estop"]:
                 self._finish("ได้รับ E-stop จากจอย ต้องเปิด Maintenance ใหม่", fault=True)
                 return
+            if self.headset_owned and (not raw_sticks or control["mode"] != "jog" or type(quest_y) is not bool):
+                self._finish("สิ้นสุดการควบคุมจากแว่น · ต้องใช้เฟรมก้านจอย Quest ในโหมด Jog", fault=True)
+                return
             now = monotonic()
             stamp = control["timestamp_ms"]
             age = (time_ns() // 1_000_000 - stamp) / 1000
             if now >= self.operator_deadline:
-                self._finish("สิทธิ์ควบคุมหรือคำสั่งจอยหมดอายุ", fault=True)
+                self._finish("สิทธิ์ควบคุมหรือคำสั่งจอยหมดอายุ", fault=not self.headset_owned)
                 return
             if self.command_deadline is not None and now >= self.command_deadline:
                 self._expire_command()
                 return
-            if stamp < self.start_ms or stamp <= self.neutral_after_ms or stamp < self.packet_ms:
+            if (stamp < self.start_ms or stamp <= self.neutral_after_ms or stamp < self.packet_ms
+                    or (self.headset_owned and stamp == self.packet_ms)):
                 return
             if not -QUEST_FUTURE_MS / 1000 <= age < LEASE:
                 return
@@ -314,7 +334,17 @@ class PhysicalMaintenance:
                 return
             self.seq, self.packet_ms = control["seq"], stamp
             deadline = now + LEASE - max(0, age)
-            if self.source == "local":
+            if self.headset_owned:
+                # The same fresh, tracked stick frame supplies both the command
+                # and its operator lease; a browser cannot prolong either.
+                if self.permit_ms is None or stamp < self.permit_ms + QUEST_FUTURE_MS:
+                    return
+                if not quest_y:
+                    self.quest_requested_exit = True
+                    self._finish("ปิด Maintenance จาก Quest")
+                    return
+                self.permitted = True
+            if self.source == "local" or self.headset_owned:
                 self.operator_deadline = deadline
             if self.entry is None or (self.source == "firebase" and not self.permitted):
                 return
@@ -392,10 +422,11 @@ class PhysicalMaintenance:
             try:
                 sample = self.read_remote()
                 if sample["status"] == "ready":
-                    self._accept(sample["control"], raw_sticks=sample.get("input_format") == "quest_sticks")
+                    self._accept(sample["control"], raw_sticks=sample.get("input_format") == "quest_sticks",
+                                 quest_y=sample.get("quest_y"))
                 else:
                     with self.cv:
-                        if self.permitted:
+                        if not self.ending.is_set() and (self.permitted or self.headset_owned):
                             if sample["status"] in FEED_WAIT_MESSAGES:
                                 self._wait_for_feed(sample["status"])
                             else:
@@ -406,7 +437,9 @@ class PhysicalMaintenance:
                 with self.cv:
                     self._wait_for_feed("unavailable")
             except Exception:
-                self._finish("อ่านข้อมูลจอย Firebase ไม่สำเร็จ", fault=True)
+                with self.cv:
+                    if not self.ending.is_set():
+                        self._finish("อ่านข้อมูลจอย Firebase ไม่สำเร็จ", fault=True)
             self.ending.wait(0.08)
 
     def _cancel_released_move(self):
@@ -441,7 +474,7 @@ class PhysicalMaintenance:
             with self.cv:
                 now = monotonic()
                 if now >= self.operator_deadline:
-                    self._finish("ขาดสัญญาณจากผู้ควบคุม", fault=True)
+                    self._finish("ขาดสัญญาณจากผู้ควบคุม", fault=not self.headset_owned)
                 elif self.command_deadline is not None and now >= self.command_deadline:
                     self._expire_command()
                 elif self.move_deadline is not None and now >= self.move_deadline:
@@ -670,6 +703,9 @@ class PhysicalMaintenance:
                     return
                 self.pose = self.entry = self.free_origin = measured
                 self.home = self.home or measured
+                if self.headset_owned:
+                    self.permit_ms = time_ns() // 1_000_000
+                    self.operator_deadline = monotonic() + LEASE
                 self.phase = "ready"
                 self.message = "พร้อมรับคำสั่ง"
             if self.source == "firebase":

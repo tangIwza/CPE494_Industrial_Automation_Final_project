@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent } from 'react';
 import { Cloud, Crosshair, Gamepad2, Hand, Home, Octagon, RotateCcw } from 'lucide-react';
-import { questFeedRequiresStop, useMaintenanceHardware, type QuestFeedStatus } from './useMaintenanceHardware';
+import { useMaintenanceHardware, type QuestFeedStatus } from './useMaintenanceHardware';
 import {
   AXES, LOCAL_SPEEDS, QUEST_LIMITS, acceptQuestCommand, createQuestSimulation, haltQuestSimulation, jogProfile,
   questSampleAge, resetQuestEstop, stepQuestSimulation, type Axes, type QuestCommand,
@@ -8,7 +8,7 @@ import {
 
 type Source = 'local' | 'firebase';
 type Simulation = ReturnType<typeof createQuestSimulation>;
-type Feed = { status: QuestFeedStatus; control: QuestCommand | null; age_ms: number | null; max_age_ms?: number; input_format?: 'quest_sticks' };
+type Feed = { status: QuestFeedStatus; control: QuestCommand | null; age_ms: number | null; max_age_ms?: number; input_format?: 'quest_sticks'; quest_y?: boolean };
 const feedLabels: Record<QuestFeedStatus, string> = {
   loading: 'กำลังอ่าน Firebase', ready: 'รับคำสั่งแล้ว', empty: 'รอคำสั่งแรก', stale: 'คำสั่งหมดอายุ',
   unavailable: 'อ่าน Firebase ไม่สำเร็จ', unconfigured: 'ยังไม่ได้ตั้งค่า Firebase URL', invalid: 'คำสั่งผิดรูปแบบ',
@@ -143,7 +143,7 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
   const [useReal, setUseReal] = useState(true);
   const real = hardware && useReal;
   const physical = useMaintenanceHardware(real, online, source);
-  const { input: sendPhysical, disarm: disarmPhysical, interrupt: interruptPhysical } = physical;
+  const { input: sendPhysical, disarm: disarmPhysical } = physical;
   const [sims] = useState(() => ({ local: createQuestSimulation(), firebase: createQuestSimulation() }));
   const sim = sims[source];
   const [view, setView] = useState(() => readView(sim));
@@ -288,9 +288,6 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
           haltQuestSimulation(sim);
         }
         if (!real) setView(readView(sim));
-        if (real && questFeedRequiresStop(status, data.control)) {
-          interruptPhysical(data.control?.estop ? 'Quest ส่งคำสั่ง E-stop' : feedLabels[status]);
-        }
         window.clearTimeout(expiryTimer);
         const current: Feed = { ...data, status, age_ms: age };
         setFeed(current); setFeedReceived(performance.now());
@@ -304,7 +301,6 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
         haltQuestSimulation(sim);
         if (!real) setView(readView(sim));
         const status = error instanceof SyntaxError ? 'invalid' : 'unavailable';
-        if (real && status === 'invalid') interruptPhysical(feedLabels.invalid);
         setFeed({ status, control: null, age_ms: null });
       } finally {
         window.clearTimeout(timeout); request = null;
@@ -322,7 +318,7 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
       mounted = false; request?.abort(); window.clearTimeout(timer); window.clearTimeout(expiryTimer);
       document.removeEventListener('visibilitychange', visibility);
     };
-  }, [isLocal, real, interruptPhysical, sim]);
+  }, [isLocal, real, sim]);
 
   function neutralLocal(suction = false) {
     selection.current = null;
@@ -369,6 +365,9 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
   const valvePulse = physical.state?.suction == null ? 'ยังไม่มีผลยืนยัน' : physical.state.suction ? 'DO9 · ดูด' : 'DO10 · ปล่อย';
   const valveStatus = <span>{lastSession ? 'พัลส์หัวดูดที่ MG400 ยืนยันในเซสชันก่อน' : 'พัลส์หัวดูดล่าสุดที่ MG400 ยืนยัน'} <b>{valvePulse}</b></span>;
   const canArm = !physical.arming && !physical.armed;
+  const questActive = physical.state?.active && physical.state.owner === 'quest';
+  const questStatus = questActive ? physical.state?.message || 'เปิดเซสชันแล้ว' :
+    physical.state?.quest_message || (physical.state?.active ? 'MG400 อยู่ในการควบคุมจากหน้าเว็บ' : 'รอสัญญาณเข้า Maintenance จากจอย Quest');
   const settingsDisabled = disabled && !(real && isLocal && canArm && !physical.armed);
   return <div className="space-y-4" onKeyDown={e => {
     if (e.repeat && (e.key === 'Enter' || e.key === ' ') && (e.target as HTMLElement).closest('button')) e.preventDefault();
@@ -389,10 +388,14 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
             : ['8013', '5174'].includes(location.port) && <a className="p-2 text-sm font-semibold text-blue-800 underline" href={`${location.protocol}//${location.hostname}:8014/#maintenance`}>เปิดสถานี MG400 จริง</a>}
         </div>
       </div>
-      {real && <div className="mt-4 space-y-3 border-t border-amber-100 pt-4">
-        <p className="text-sm text-slate-700">{isLocal ? 'เมื่อจอยพร้อม ลากวงจอยหรือเลื่อนแถบแกนเพื่อปรับทิศและความเร็ว Jog' :
-          feed.control && !rawJog ? 'กดเริ่มควบคุมหุ่นจริง วางจอยตรงกลางแล้วปล่อย Grip เมื่อจอยพร้อมจึงกำ Grip เพื่อขยับ' :
-            'กดเริ่มควบคุมหุ่นจริง วางก้านทั้งสองตรงกลาง ปล่อย Grip ซ้ายและไกขวา เมื่อพร้อมให้ดันก้านเพื่อขยับ คืนก้านตรงกลางเพื่อหยุด'}</p>
+      {!real && !isLocal && <p className="mt-4 text-sm text-slate-700">หากต้องการทดสอบเฉพาะหุ่นจำลอง ให้ตั้ง Y ซ้ายเป็นปิด เพราะสถานี MG400 รับค่า Y จากแว่นผ่าน Firebase โดยตรง</p>}
+      {real && !isLocal && <div className="mt-4 space-y-2 border-t border-amber-100 pt-4">
+        <p className="text-sm text-slate-700">เมื่อออเดอร์ล่าสุดเป็น <b>finish</b> และคิวว่าง วางก้านทั้งสองตรงกลาง ปล่อย Grip กับไก แล้วกด <b>Y บนจอยซ้าย</b> เพื่อเปิด Maintenance กดอีกครั้งเพื่อออก</p>
+        <p className="text-sm font-semibold text-slate-700" role="status">{questActive && 'Quest ควบคุม MG400 · '}{physical.message || questStatus}</p>
+        {questActive && <button type="button" className={`${button} border-red-300 bg-red-50 text-red-700`} onClick={() => void physical.stopQuest()}><Octagon size={16} /> หยุดการควบคุมจาก Quest</button>}
+      </div>}
+      {real && isLocal && <div className="mt-4 space-y-3 border-t border-amber-100 pt-4">
+        <p className="text-sm text-slate-700">เมื่อจอยพร้อม ลากวงจอยหรือเลื่อนแถบแกนเพื่อปรับทิศและความเร็ว Jog</p>
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" className={`${button} border-amber-600 bg-amber-100 text-amber-900`} disabled={!canArm} onClick={startHardware}>
             {physical.arming ? 'กำลังเปิดการควบคุม…' : 'เริ่มควบคุมหุ่นจริง'}
@@ -402,21 +405,21 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
         <p className="text-sm text-slate-600" role="status">{physical.message || physical.state?.error || (centeringJog && 'เลื่อนจอยเข้ากลาง รอให้ MG400 ยืนยันการหยุด แล้วจึงเลือกทิศใหม่') ||
           (physical.armed && isLocal && hardwareReady && gripping && !hand && !local.home && jogSpeed === 0 ? 'จอยอยู่ในช่วงหยุด · เลื่อนออกถึง 0.10 เพื่อขยับต่อ' :
             physical.armed && isLocal && hardwareReady && !hand && physical.state?.phase === 'ready' && !gripping ? 'จอยพร้อม · ลากวงจอย เลื่อนแถบแกน หรือกดปุ่มทิศเพื่อเริ่ม' :
-            physical.armed ? physical.state?.message || 'กำลังรอให้หุ่นพร้อม' : physical.state?.active ? 'หุ่นจริงกำลังรับคำสั่งจากหน้าจออื่น' : !stationFree ? 'หยุดสถานีออเดอร์ก่อนเริ่ม Maintenance' : 'รอผู้ใช้เริ่มควบคุมหุ่นจริง')}</p>
+            physical.armed ? physical.state?.message || 'กำลังรอให้หุ่นพร้อม' : questActive ? 'Quest กำลังควบคุม MG400' : physical.state?.active ? 'หุ่นจริงกำลังรับคำสั่งจากหน้าจออื่น' : !stationFree ? 'หยุดสถานีออเดอร์ก่อนเริ่ม Maintenance ด้วยจอยบนเว็บ' : 'รอผู้ใช้เริ่มควบคุมหุ่นจริง')}</p>
       </div>}
     </section>
     {!isLocal && <section className={card} aria-label="สถานะ Firebase">
       <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="font-bold">สัญญาณจาก Quest</h2><code className="text-xs text-slate-500">/maintenance/control.json</code></div>
         <p role="status" className="text-sm font-semibold">{feedLabels[displayedStatus]}</p></div>
       <div className="mt-3 flex flex-wrap gap-x-6 gap-y-1 text-sm text-slate-600"><span>seq <b>{feed.control?.seq ?? '—'}</b></span><span>อายุคำสั่ง <b>{feedAge === null ? '—' : `${(feedAge / 1000).toFixed(1)} s`}</b></span>
+        {real && feed.input_format === 'quest_sticks' && <span>คำขอ Maintenance จาก Y ซ้าย <b>{displayedStatus === 'ready' && typeof feed.quest_y === 'boolean' ? (feed.quest_y ? 'เปิด (true)' : 'ปิด (false)') : '—'}</b></span>}
         {feed.control && <><span>Grip <b>{feed.control.clutch ? 'กำอยู่' : 'ปล่อย'}</b></span>
           {rawJog ? <span>ไกขวาจาก Quest <b>{feed.control.suction ? 'กด' : 'ปล่อย'}</b></span>
             : <span>คำขอหัวดูดจาก Quest <b>{feed.control.suction ? 'ดูด' : 'ปล่อย'}</b></span>}
           <span>Home <b>{feed.control.home ? 'เปิด' : 'ปิด'}</b></span><span>E-stop <b>{feed.control.estop ? 'เปิด' : 'ปิด'}</b></span></>}</div>
       {real && <div className="mt-3 space-y-1 text-sm text-slate-700">
         {valveStatus}
-        {physical.state?.active === false && !physical.arming && !physical.armed &&
-          <p>กด “เริ่มควบคุมหุ่นจริง” เพื่อให้ MG400 รับคำสั่งจากไก</p>}
+        {displayedStatus === 'stale' && <p>สถานีรอข้อมูลจอยสดจากแว่น</p>}
       </div>}
       {feed.input_format === 'quest_sticks' && <div className="mt-4 border-t border-slate-200 pt-3">
         <h3 className="text-sm font-semibold">ผังจอย Quest · Jog</h3>
@@ -499,7 +502,7 @@ export default function Maintenance({ hardware, stationPhase, online }: Props) {
         <h2 className="mb-3 flex items-center gap-2 text-base font-bold"><Crosshair size={18} className="text-amber-700" /> {lastSession ? 'ตำแหน่ง MG400 เมื่อจบเซสชัน' : 'ตำแหน่ง MG400 จริง'}</h2>
         {lastSession && <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm">
           <p className="font-semibold">สิ้นสุดการควบคุมหุ่นจริง{lastReason ? ' · ' + lastReason : ''}</p>
-          <button type="button" className="mt-1 text-blue-800 underline" onClick={() => document.getElementById('maintenance-target')?.scrollIntoView({ block: 'start' })}>ไปที่ปุ่มเริ่มควบคุมหุ่นจริง</button>
+          {isLocal && <button type="button" className="mt-1 text-blue-800 underline" onClick={() => document.getElementById('maintenance-target')?.scrollIntoView({ block: 'start' })}>ไปที่ปุ่มเริ่มควบคุมหุ่นจริง</button>}
         </div>}
         <div className="mb-3 flex flex-wrap gap-2 text-sm text-slate-600"><span>สถานะ <b>{physical.state?.phase ?? '—'}</b></span>
           <span>Grip ที่ backend <b>{!physical.state?.active || physical.state.accepted_clutch == null ? '—' : physical.state.accepted_clutch ? 'เปิด' : 'ปิด'}</b></span>

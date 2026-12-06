@@ -270,3 +270,22 @@ class DashboardHTTPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(session.seq, 900)
         self.device.move.assert_not_called()
         self.device.output.assert_not_called()
+
+    async def test_stop_quest_only_stops_the_requested_headset_owner(self):
+        self.use_mock_hardware()
+        arm = "/api/maintenance/arm"
+        stop = "/api/maintenance/stop-quest"
+        self.assertEqual((await self.request("POST", stop, {"quest_generation": True}))[0], 400)
+        self.assertEqual((await self.request("POST", stop, {"quest_generation": 1}))[0], 409)
+        # Browser clients cannot select internal headset ownership via the legacy API.
+        self.assertEqual((await self.request("POST", arm, {"source": "firebase", "headset_owned": True}))[0], 400)
+        sample = {"status": "ready", "input_format": "quest_sticks", "quest_y": True,
+                  "control": self.quest_packet(1)}
+        with patch.object(self.station, "quest_order_status", return_value="finish"), \
+                patch.object(self.station, "quest_sample", return_value=sample):
+            token = self.station.arm_quest()
+            state = self.station.maintenance_state()
+            self.assertEqual(state["owner"], "quest")
+            self.assertNotIn(token, json.dumps(state))
+            self.assertEqual((await self.request("POST", stop, {"quest_generation": state["quest_generation"] - 1}))[0], 409)
+            self.assertEqual((await self.request("POST", stop, {"quest_generation": state["quest_generation"]}))[0], 200)

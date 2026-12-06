@@ -19,10 +19,12 @@ import uvicorn
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import backend
 import dobot_api
+from quest_headset import run_quest_supervisor
 
 
 HOST = "127.0.0.1"
 CONTROL = "/maintenance/control.json"
+LATEST = "/robot_queue/latest.json"
 
 
 def http_json(url, method="GET", data=None):
@@ -33,23 +35,23 @@ def http_json(url, method="GET", data=None):
 
 
 class LatestControl(BaseHTTPRequestHandler):
-    """Implement just the RTDB REST path used by this station (latest value wins)."""
+    """Serve the current controller frame and latest order over RTDB-style REST."""
 
     def do_PUT(self):
-        if self.path != CONTROL:
+        if self.path not in (CONTROL, LATEST):
             return self.send_error(404)
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         with self.server.lock:
-            self.server.frame = data
+            self.server.values[self.path] = data
         self.reply(data)
 
     def do_GET(self):
-        if self.path != CONTROL:
+        if self.path not in (CONTROL, LATEST):
             return self.send_error(404)
         if self.server.offline.is_set():
             return self.send_error(503)
         with self.server.lock:
-            frame = self.server.frame
+            frame = self.server.values.get(self.path)
         self.reply(frame)
 
     def reply(self, value):
@@ -147,7 +149,7 @@ class QuestTransportE2E(unittest.TestCase):
         self.feed = ThreadingHTTPServer((HOST, 0), LatestControl)
         self.feed.lock = threading.Lock()
         self.feed.offline = threading.Event()
-        self.feed.frame = None
+        self.feed.values = {}
         self.start_server(self.feed)
         self.feed_url = f"http://{HOST}:{self.feed.server_port}{CONTROL}"
         self.override(backend, "MAINTENANCE_URL", self.feed_url)
@@ -161,6 +163,7 @@ class QuestTransportE2E(unittest.TestCase):
             self.override(dobot_api, setting, server.server_address[1])
 
         station = backend.Station(":memory:", hardware=True, robot_ip=HOST)
+        self.station = station
         self.addCleanup(station.close)
         listen = socket.socket()
         self.addCleanup(listen.close)
@@ -181,13 +184,14 @@ class QuestTransportE2E(unittest.TestCase):
         self.seq = self.permit_seq = 0
 
     def write(self, x=0, grip=False, *, seq=None, age_ms=0, estop=False, raw=False, trigger=0,
-              tracked=True, home=False, left_y=0, right_stick=(0, 0)):
+              tracked=True, home=False, left_y=0, right_stick=(0, 0), y_button=False):
         self.seq += 1
         frame = {"seq": self.seq if seq is None else seq, "timestamp_ms": time.time_ns() // 1_000_000 - age_ms,
                  "mode": "jog", "speed_pct": 20, "clutch": False, "home": False, "suction": False,
                  "estop": estop, "jog": dict.fromkeys("xyzr", 0)}
         if raw:
-            frame["left"] = {"tracked": True, "stick": {"x": x, "y": left_y}, "grip": int(grip), "btn_x": home}
+            frame["left"] = {"tracked": True, "stick": {"x": x, "y": left_y}, "grip": int(grip),
+                             "btn_x": home, "btn_y": y_button}
             frame["right"] = {"tracked": tracked, "stick": {"x": right_stick[0], "y": right_stick[1]},
                               "trigger": trigger, "btn_b": False}
         else:
@@ -250,6 +254,37 @@ class QuestTransportE2E(unittest.TestCase):
         self.assertEqual(len(self.controller.log("motion")), stopped_moves)
         outputs = self.controller.log("dashboard")
         self.assertEqual((outputs.count("DOExecute(9,1)"), outputs.count("DOExecute(10,1)")), (1, 1))
+
+    def test_headset_y_toggle_controls_real_protocol_without_browser_arming(self):
+        order_url = f"http://{HOST}:{self.feed.server_port}{LATEST}"
+        self.override(backend, "LATEST_URL", order_url)
+        self.assertEqual(http_json(order_url, "PUT", {"status": "paid"}), {"status": "paid"})
+        self.write(raw=True, y_button=True)
+        self.station.quest_worker = threading.Thread(target=run_quest_supervisor,
+                                                    args=(self.station, self.station.quest_shutdown), daemon=True)
+        self.station.quest_worker.start()
+
+        def enabled_neutral():
+            self.write(raw=True, y_button=True)
+
+        denied = self.until(lambda s: "finish" in (s["quest_message"] or ""), enabled_neutral)
+        self.assertFalse(denied["active"])
+        self.assertNotIn("EnableRobot()", self.controller.log("dashboard"))
+        self.assertEqual(self.controller.log("motion"), [])
+
+        self.assertEqual(http_json(order_url, "PUT", {"status": "finish"}), {"status": "finish"})
+        armed = self.until(lambda s: s["active"] and s["accepted_mode"] == "jog",
+                           lambda: self.write(.55, raw=True, y_button=True))
+        self.assertFalse(armed["neutral_seen"])
+        self.assertEqual(self.controller.log("motion"), [])
+        ready = self.until(lambda s: s["neutral_seen"], enabled_neutral)
+        self.assertEqual(ready["owner"], "quest")
+        self.until(lambda s: s["pose"][0] > ready["pose"][0], lambda: self.write(.55, raw=True, y_button=True))
+        self.assertTrue(any("SpeedL=50" in command for command in self.controller.log("motion")))
+        ended = self.until(lambda s: not s["active"], lambda: self.write(.55, raw=True, trigger=1, y_button=False))
+        self.assertEqual(ended["phase"], "stopped", ended)
+        self.assertIn("DisableRobot()", self.controller.log("dashboard"))
+        self.assertNotIn("DOExecute(9,1)", self.controller.log("dashboard"))
 
     def test_both_raw_sticks_move_all_four_axes_without_grip(self):
         origin = self.arm(raw=True)["pose"]

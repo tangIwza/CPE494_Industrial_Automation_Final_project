@@ -89,8 +89,9 @@ class PhysicalMaintenanceTests(unittest.TestCase):
             time.sleep(0.004)
         self.fail("timeout waiting for maintenance state")
 
-    def start(self, source="local", remote=None, home=None):
-        session = maintenance.PhysicalMaintenance(self.robot, remote, source=source, home_pose=home)
+    def start(self, source="local", remote=None, home=None, *, headset_owned=False):
+        session = maintenance.PhysicalMaintenance(self.robot, remote, source=source, home_pose=home,
+                                                 headset_owned=headset_owned)
         worker = threading.Thread(target=session.run)
         worker.start()
         def close():
@@ -100,6 +101,97 @@ class PhysicalMaintenanceTests(unittest.TestCase):
         self.addCleanup(close)
         self.until(lambda: session.status()["phase"] == "ready")
         return session
+
+    def test_headset_owner_releases_to_neutral_then_controls_jog_and_valve_without_browser(self):
+        moving, trigger, y = threading.Event(), threading.Event(), threading.Event()
+        y.set()
+        moving.set()
+        trigger.set()
+        def remote():
+            return {"status": "ready", "input_format": "quest_sticks", "quest_y": y.is_set(),
+                    "control": self.command(jog={**self.axes, "x": int(moving.is_set())}, suction=trigger.is_set())}
+
+        session = self.start("firebase", remote, headset_owned=True)
+        with self.assertRaises(ValueError):
+            session.permit(True, 0)
+        self.until(lambda: session.status()["accepted_mode"] == "jog")
+        self.assertTrue(session.status()["headset_owned"])
+        # Turning Y on while steering or gripping the trigger cannot start either.
+        self.until(lambda: session.command and session.command["suction"])
+        self.assertFalse(session.neutral_seen)
+        self.assertEqual(self.robot.outputs, [])
+        self.assertEqual(self.robot.moves, [])
+        moving.clear()
+        trigger.clear()
+        self.until(lambda: session.neutral_seen)
+        moving.set()
+        self.until(lambda: self.robot.moves)
+        moving.clear()
+        self.until(lambda: self.robot.cancel_called.is_set() and session.jog_stream is None)
+        trigger.set()
+        self.until(lambda: session.status()["suction"] is True)
+        trigger.clear()
+        self.until(lambda: session.status()["suction"] is False)
+        self.assertEqual(self.robot.outputs, [(9, True), (9, False), (10, True), (10, False)])
+        self.assertFalse(session.ending.is_set())
+        y.clear()
+        self.until(lambda: self.robot.closed)
+        self.assertTrue(session.status()["quest_requested_exit"])
+        self.assertEqual(session.status()["phase"], "stopped")
+        self.assertTrue(self.robot.halted.is_set())
+
+    def test_headset_owner_requires_both_new_sequence_and_new_capture_for_lease(self):
+        with self.assertRaises(ValueError):
+            maintenance.PhysicalMaintenance(self.robot, None, source="local", headset_owned=True)
+        session = maintenance.PhysicalMaintenance(self.robot, None, source="firebase", headset_owned=True)
+        session.entry = self.robot.pose()
+        with patch.object(maintenance, "time_ns") as clock, patch.object(maintenance, "monotonic") as ticking:
+            base = session.start_ms
+            capture = base + 300
+            session.permit_ms = base
+            ticking.return_value = 100
+            session.operator_deadline = 104
+            clock.return_value = capture * 1_000_000
+            session._accept(self.command(timestamp_ms=capture), raw_sticks=True, quest_y=True)
+            self.assertTrue(session.neutral_seen)
+            deadline = session.operator_deadline
+            ticking.return_value = 100.2
+            clock.return_value += 200_000_000
+            session._accept(self.command(timestamp_ms=capture), raw_sticks=True, quest_y=False)
+            session._accept(self.command(seq=session.seq, timestamp_ms=capture + 200), raw_sticks=True, quest_y=False)
+            self.assertEqual(session.operator_deadline, deadline)
+            self.assertFalse(session.ending.is_set())
+            ticking.return_value = deadline
+            session._accept(self.command(timestamp_ms=capture + 201), raw_sticks=True, quest_y=False)
+            self.assertTrue(session.ending.is_set())
+            self.assertFalse(session.error)
+            self.assertFalse(session.status()["quest_requested_exit"])
+
+    def test_headset_owner_ends_on_feed_loss_legacy_tracking_or_estop(self):
+        for condition in ("stale", "empty", "clock_ahead", "unavailable", "untracked", "legacy", "estop", "missing-y"):
+            with self.subTest(condition=condition):
+                self.robot = FakeMG400()
+                change = threading.Event()
+                def remote():
+                    if change.is_set() and condition == "unavailable":
+                        raise OSError("offline")
+                    if change.is_set() and condition in ("stale", "empty", "clock_ahead", "untracked"):
+                        return {"status": condition}
+                    return {"status": "ready", "control": self.command(estop=change.is_set() and condition == "estop"),
+                            "quest_y": None if change.is_set() and condition == "missing-y" else not change.is_set(),
+                            "input_format": "legacy" if change.is_set() and condition == "legacy" else "quest_sticks"}
+
+                session = self.start("firebase", remote, headset_owned=True)
+                self.until(lambda: session.neutral_seen)
+                change.set()
+                self.until(lambda: self.robot.closed)
+                self.assertTrue(self.robot.halted.is_set())
+                clean = condition in ("stale", "empty", "clock_ahead", "unavailable")
+                self.assertEqual(session.status()["phase"], "stopped" if clean else "fault")
+                self.assertFalse(session.status()["quest_requested_exit"])
+                session._accept(self.command(jog={**self.axes, "x": 1}), raw_sticks=True)
+                self.assertEqual(self.robot.moves, [])
+                self.assertEqual(self.robot.outputs, [])
 
     def test_jog_needs_postarm_neutral_release_and_never_replays_a_packet(self):
         session = self.start()

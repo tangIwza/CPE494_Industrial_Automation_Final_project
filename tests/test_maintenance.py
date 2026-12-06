@@ -63,6 +63,21 @@ class MaintenanceFeedTests(unittest.TestCase):
         cmd = self.snapshot(frame)["control"]
         self.assertEqual((cmd["clutch"], cmd["suction"], cmd["home"]), (False, False, False))
 
+    def test_headset_y_requires_boolean_in_fresh_tracked_raw_frame(self):
+        frame = self.raw_jog()
+        for value in (True, False):
+            frame["left"]["btn_y"] = value
+            self.assertIs(self.snapshot(frame, physical=True)["quest_y"], value)
+        frame["left"]["btn_y"] = 1
+        self.assertNotIn("quest_y", self.snapshot(frame, physical=True))
+        del frame["left"]["btn_y"]
+        self.assertNotIn("quest_y", self.snapshot(frame, physical=True))
+        frame["left"].update(btn_y=True, tracked=False)
+        self.assertNotIn("quest_y", self.snapshot(frame, physical=True))
+        frame["left"]["tracked"] = True
+        frame["timestamp_ms"] -= 1500
+        self.assertNotIn("quest_y", self.snapshot(frame, physical=True))
+
     def test_raw_home_and_stop_button_mapping(self):
         frame = self.raw_jog()
         del frame["estop"]

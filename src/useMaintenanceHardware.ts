@@ -4,11 +4,14 @@ import type { Pose } from './types';
 
 type Source = 'local' | 'firebase';
 export type QuestFeedStatus = 'loading' | 'ready' | 'empty' | 'stale' | 'unavailable' | 'unconfigured' | 'invalid' | 'untracked' | 'clock_ahead';
-type StopCause = 'operator' | 'focus' | 'navigation' | 'telemetry' | 'input' | 'remote';
+type StopCause = 'operator' | 'focus' | 'navigation' | 'telemetry' | 'input';
 interface HardwareState {
   active: boolean;
   phase: string;
   source: Source | null;
+  owner?: 'quest' | 'web' | null;
+  quest_generation?: number | null;
+  quest_message?: string | null;
   pose: Pose | null;
   home_pose: Pose | null;
   suction: boolean | null;
@@ -20,11 +23,6 @@ interface HardwareState {
   neutral_seen?: boolean;
   moves_sent?: number;
   jog_speed_pct?: number;
-}
-
-export function questFeedRequiresStop(status: QuestFeedStatus, control: QuestCommand | null) {
-  const waiting = ['loading', 'empty', 'stale', 'unavailable', 'clock_ahead'].includes(status);
-  return !!control?.estop || (!waiting && (status !== 'ready' || !control));
 }
 
 class HardwareHttpError extends Error {
@@ -60,11 +58,10 @@ export function useMaintenanceHardware(selected: boolean, online: boolean, sourc
   const [arming, setArming] = useState(false);
   const [message, setMessage] = useState('');
   const [statusReadError, setStatusReadError] = useState('');
+  const [questStopError, setQuestStopError] = useState<{ generation: number; message: string } | null>(null);
   const version = useRef(0);
   const pendingArm = useRef(false);
   const session = useRef<{ id: string; source: Source } | null>(null);
-  const held = useRef(false);
-  const permitSeq = useRef(0);
   const inputPending = useRef(0);
   const previousClutch = useRef(false);
   const lastLocal = useRef<QuestCommand | null>(null);
@@ -74,11 +71,9 @@ export function useMaintenanceHardware(selected: boolean, online: boolean, sourc
     const ticket = ++version.current;
     const previous = session.current;
     const last = lastLocal.current;
-    const hadPermit = held.current;
     if (previous) checkStopResult.current = cause ? 'fault' : 'result';
     session.current = null;
     pendingArm.current = false;
-    held.current = false;
     previousClutch.current = false;
     lastLocal.current = null;
     inputPending.current = 0;
@@ -89,9 +84,6 @@ export function useMaintenanceHardware(selected: boolean, online: boolean, sourc
         const control = { ...last, seq: last.seq + 1, timestamp_ms: Date.now(), clutch: false, home: false, jog: { x: 0, y: 0, z: 0, r: 0 } };
         void hardwareRequest('input', { session_id: previous.id, control }).catch(() => {});
       }
-      if (previous.source === 'firebase' && hadPermit) {
-        void hardwareRequest('permit', { session_id: previous.id, seq: ++permitSeq.current, held: false }).catch(() => {});
-      }
       void hardwareRequest('disarm', { session_id: previous.id, cause }).catch(error => {
         if (ticket !== version.current || (error instanceof HardwareHttpError && error.status === 409)) return;
         setMessage([reason, 'ติดต่อเพื่อยืนยันการหยุดไม่ได้ · ' + errorText(error)].filter(Boolean).join(' · '));
@@ -99,15 +91,11 @@ export function useMaintenanceHardware(selected: boolean, online: boolean, sourc
     }
   }, []);
 
-  const interrupt = useCallback((reason: string) => {
-    if (session.current || pendingArm.current) disarm(reason, 'remote');
-  }, [disarm]);
-
-  const write = useCallback((path: 'input' | 'permit', data: object, urgent: boolean) => {
+  const write = useCallback((control: QuestCommand, urgent: boolean) => {
     const owner = session.current;
     if (!owner || (!urgent && inputPending.current > 0)) return false;
     ++inputPending.current;
-    void hardwareRequest(path, { ...data, session_id: owner.id }, 1000)
+    void hardwareRequest('input', { control, session_id: owner.id }, 1000)
       .catch(error => {
         if (session.current === owner) disarm('หยุดการควบคุม · ' + errorText(error),
           error instanceof HardwareHttpError && error.status === 409 ? null : 'input');
@@ -119,13 +107,13 @@ export function useMaintenanceHardware(selected: boolean, online: boolean, sourc
     if (session.current?.source !== 'local') return;
     // A centered stick must get past an in-flight movement request. Later steering
     // waits for both responses, then the heartbeat sends the current direction.
-    if (write('input', { control }, isUrgentLocalInput(lastLocal.current, control))) {
+    if (write(control, isUrgentLocalInput(lastLocal.current, control))) {
       lastLocal.current = control;
     }
     previousClutch.current = control.clutch;
   }, [write]);
   const arm = useCallback(async () => {
-    if (!selected || session.current || pendingArm.current || document.hidden) return;
+    if (!selected || source !== 'local' || session.current || pendingArm.current || document.hidden) return;
     const ticket = ++version.current;
     checkStopResult.current = null;
     pendingArm.current = true; setArming(true); setMessage('');
@@ -137,19 +125,7 @@ export function useMaintenanceHardware(selected: boolean, online: boolean, sourc
         return;
       }
       session.current = { id: reply.session_id, source };
-      previousClutch.current = false; permitSeq.current = 0; held.current = false;
-      if (source === 'firebase') {
-        // Each new session acknowledges a released permit before this click grants it.
-        for (const grant of [false, true]) {
-          held.current = grant;
-          await hardwareRequest('permit', { session_id: reply.session_id, seq: ++permitSeq.current, held: grant }, 1000);
-          if (ticket !== version.current) return;
-          if (document.hidden) {
-            disarm('สิ้นสุดการควบคุมเมื่อออกจากหน้าจอ', 'focus');
-            return;
-          }
-        }
-      }
+      previousClutch.current = false;
       setArmed(true);
     } catch (error) {
       if (ticket === version.current) {
@@ -163,10 +139,22 @@ export function useMaintenanceHardware(selected: boolean, online: boolean, sourc
   }, [disarm, selected, source]);
 
   useEffect(() => {
-    if (!online && source === 'firebase' && (session.current || pendingArm.current)) {
+    if (!online && (session.current || pendingArm.current)) {
       disarm('ขาดการเชื่อมต่อกับ backend ของสถานี', 'telemetry');
     }
-  }, [disarm, online, source]);
+  }, [disarm, online]);
+
+  const stopQuest = async () => {
+    if (!selected || source !== 'firebase' || !state?.active || state.owner !== 'quest' || !state.quest_generation) return;
+    const generation = state.quest_generation;
+    const ticket = version.current;
+    setQuestStopError(null);
+    try {
+      await hardwareRequest('stop-quest', { quest_generation: generation });
+    } catch (error) {
+      if (ticket === version.current) setQuestStopError({ generation, message: 'หยุดโหมด Quest ไม่สำเร็จ · ' + errorText(error) });
+    }
+  };
 
   useEffect(() => {
     if (!selected) { setState(null); setStatusReadError(''); return; }
@@ -196,7 +184,7 @@ export function useMaintenanceHardware(selected: boolean, online: boolean, sourc
         setState(null);
         const detail = 'อ่านสถานะหุ่นจริงไม่ได้ · ' + errorText(error);
         setStatusReadError(detail);
-        if (previousClutch.current || held.current || pendingArm.current) disarm(detail, 'telemetry');
+        if (previousClutch.current || pendingArm.current) disarm(detail, 'telemetry');
       } finally {
         if (mounted) timer = window.setTimeout(poll, 300);
       }
@@ -206,17 +194,14 @@ export function useMaintenanceHardware(selected: boolean, online: boolean, sourc
     const hidden = () => { if (document.hidden) lostFocus(); };
     window.addEventListener('blur', lostFocus); window.addEventListener('pagehide', lostFocus);
     document.addEventListener('visibilitychange', hidden);
-    const heartbeat = window.setInterval(() => {
-      if (!document.hidden && !pendingArm.current && held.current && session.current?.source === 'firebase') {
-        write('permit', { held: true, seq: ++permitSeq.current }, false);
-      }
-    }, 160);
     return () => {
-      mounted = false; window.clearTimeout(timer); window.clearInterval(heartbeat);
+      mounted = false; window.clearTimeout(timer);
       window.removeEventListener('blur', lostFocus); window.removeEventListener('pagehide', lostFocus);
       document.removeEventListener('visibilitychange', hidden); disarm('', 'navigation');
     };
-  }, [selected, source, write, disarm]);
+  }, [selected, source, disarm]);
 
-  return { state, armed, arming, message: statusReadError || message, arm, disarm, interrupt, input };
+  const actionMessage = source === 'local' ? message :
+    questStopError && state?.active && state.quest_generation === questStopError.generation ? questStopError.message : '';
+  return { state, armed, arming, message: statusReadError || actionMessage, arm, disarm, stopQuest, input };
 }
