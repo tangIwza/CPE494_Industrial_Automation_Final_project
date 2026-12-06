@@ -7,7 +7,9 @@ export interface StationConfig {
 }
 
 export interface StationOrder {
+  seq?: number;
   order_id: string;
+  timestamp?: string;
   source: string;
   slots: number[];
   status: string;

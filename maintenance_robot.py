@@ -15,6 +15,13 @@ TRAVEL_LIMIT = 30.0      # Hand travel around its measured workspace origin, mm 
 JOG_PERIOD = 0.015
 JOG_SEGMENT = 4.0  # mm of translation or degrees of rotation
 JOG_LOOKAHEAD = 2
+QUEST_FUTURE_MS = 250
+FEED_WAIT_MESSAGES = {
+    "stale": "รอสัญญาณ Quest · เฟรมจอยหมดอายุ",
+    "unavailable": "รอสัญญาณ Quest · อ่าน Firebase ไม่สำเร็จ",
+    "empty": "รอสัญญาณ Quest · ยังไม่มีเฟรมจอย",
+    "clock_ahead": "รอสัญญาณ Quest · ตรวจเวลาในแว่นและคอมสถานี",
+}
 
 
 def jog_velocity(axes):
@@ -117,11 +124,14 @@ class PhysicalMaintenance:
         self.suction = None  # a latching valve has no vacuum feedback on these outputs
         self.last_suction_request = None
         self.command = None
+        self.raw_sticks = False
+        self.raw_home_down = False
         self.seq = self.permit_seq = -1
         self.packet_ms = -1
         self.start_ms = time_ns() // 1_000_000
         self.operator_deadline = monotonic() + STARTUP_GRACE
         self.command_deadline = None
+        self.feed_wait_reason = None
         self.move_deadline = None
         self.release_deadline = None
         self.center_stop = False
@@ -138,12 +148,17 @@ class PhysicalMaintenance:
     def status(self):
         with self.cv:
             message = self.error or self.message
-            if self.phase == "ready" and not self.error:
+            phase = self.phase
+            if self.feed_wait_reason and phase == "ready" and not self.error:
+                phase, message = "waiting_feed", self.feed_wait_reason
+            elif phase == "ready" and not self.error:
                 if self.source == "firebase" and not self.permitted:
                     message = "รอเปิดสิทธิ์จอย Quest บนเว็บ"
                 elif not self.neutral_seen:
                     message = ("รอจอยบนเว็บส่งค่ากลางโดยปิด Grip" if self.source == "local"
-                               else "ให้จอย Quest อยู่ตรงกลางแล้วปล่อย Grip")
+                               else "คืนก้าน Quest ตรงกลาง ปล่อย Grip ซ้ายและไกขวา")
+                elif self.raw_sticks:
+                    message = "จอยพร้อมแล้ว · เอียงก้านเพื่อ Jog คืนก้านเข้ากลางเพื่อหยุด"
                 elif self.command and not self.command["clutch"]:
                     if self.source == "firebase":
                         message = "จอยพร้อมแล้ว · กำ Grip ที่จอย Quest ค้างไว้เพื่อเคลื่อนที่"
@@ -155,7 +170,7 @@ class PhysicalMaintenance:
                 elif (self.command and self.command["mode"] == "jog" and not jog_velocity(self.command["jog"])[1]
                       and not self.command["home"] and not self.remote_home):
                     message = "รับ Grip แล้ว · รอทิศทาง Jog"
-            return {"phase": self.phase, "source": self.source, "pose": self.pose, "home": self.home,
+            return {"phase": phase, "source": self.source, "pose": self.pose, "home": self.home,
                     "suction": self.suction, "message": message, "neutral_seen": self.neutral_seen,
                     "accepted_mode": self.command["mode"] if self.command else None,
                     "accepted_clutch": self.command["clutch"] if self.command else None,
@@ -203,6 +218,35 @@ class PhysicalMaintenance:
         self.message = "รอ MG400 ยืนยันการหยุด Jog"
         self.cv.notify_all()
 
+    def _wait_for_feed(self, status):
+        # The operator still owns the session. Revoke only the remote motion
+        # command, and clear Home, Hand and queued Jog destinations on entry.
+        if self.ending.is_set() or not self.permitted:
+            return
+        already_waiting = self.feed_wait_reason is not None
+        self.feed_wait_reason = FEED_WAIT_MESSAGES[status]
+        if already_waiting:
+            return
+        self.command_deadline = None
+        self.command = None
+        self._require_fresh_neutral()
+        self.jog_speed_pct = 0
+        self._release()
+        if self.move_cancelled is not None and self.move_deadline is not None and not self.move_cancelled.is_set():
+            self._cancel_step()
+
+    def _require_fresh_neutral(self):
+        self.neutral_seen = False
+        # On recovery, reject even a pre-stop capture from a fast headset clock.
+        cutoff = time_ns() // 1_000_000 + (QUEST_FUTURE_MS if self.feed_wait_reason else 0)
+        self.neutral_after_ms = max(self.neutral_after_ms, cutoff)
+
+    def _expire_command(self):
+        if self.source == "firebase":
+            self._wait_for_feed("stale")
+        else:
+            self._finish("คำสั่งจอยหมดอายุ", fault=True)
+
     def permit(self, held, seq):
         if self.source != "firebase" or type(held) is not bool or type(seq) is not int or seq < 0:
             raise ValueError("สิทธิ์ Grip ไม่ตรงกับแหล่งจอย")
@@ -220,6 +264,7 @@ class PhysicalMaintenance:
                 return
             if held != self.permitted:
                 self.permit_ms = time_ns() // 1_000_000 if held else None
+                self.feed_wait_reason = None
                 self.neutral_seen = False
                 self.command = None
                 self.command_deadline = monotonic() + LEASE if held else None
@@ -232,7 +277,7 @@ class PhysicalMaintenance:
             raise ValueError("เซสชันนี้รับค่าจอยจาก Firebase")
         self._accept(control)
 
-    def _accept(self, control):
+    def _accept(self, control, *, raw_sticks=False):
         with self.cv:
             if self.ending.is_set():
                 return
@@ -242,12 +287,30 @@ class PhysicalMaintenance:
             now = monotonic()
             stamp = control["timestamp_ms"]
             age = (time_ns() // 1_000_000 - stamp) / 1000
-            if now >= self.operator_deadline or (self.command_deadline is not None and now >= self.command_deadline):
+            if now >= self.operator_deadline:
                 self._finish("สิทธิ์ควบคุมหรือคำสั่งจอยหมดอายุ", fault=True)
                 return
-            if stamp < self.start_ms or stamp <= self.neutral_after_ms or control["seq"] <= self.seq or stamp < self.packet_ms:
+            if self.command_deadline is not None and now >= self.command_deadline:
+                self._expire_command()
                 return
-            if not -0.25 <= age < LEASE:
+            if stamp < self.start_ms or stamp <= self.neutral_after_ms or stamp < self.packet_ms:
+                return
+            if not -QUEST_FUTURE_MS / 1000 <= age < LEASE:
+                return
+            if self.feed_wait_reason:
+                # Record fresh observations even while braking or held. An older
+                # neutral followed by a replay of an already-seen grip cannot rearm.
+                if stamp <= self.packet_ms or control["seq"] == self.seq:
+                    return
+                self.seq, self.packet_ms = control["seq"], stamp
+                if self.jog_stream or self.move_cancelled is not None:
+                    return  # Wait for the actual controller stop before accepting a neutral.
+                if (control["clutch"] or control["home"] or jog_velocity(control["jog"])[1]
+                        or (raw_sticks and control["suction"])):
+                    self.feed_wait_reason = "รับสัญญาณ Quest แล้ว · คืนก้านจอยเข้ากลาง ปล่อย Grip และไก"
+                    return
+                self.feed_wait_reason = None
+            elif control["seq"] <= self.seq:
                 return
             self.seq, self.packet_ms = control["seq"], stamp
             deadline = now + LEASE - max(0, age)
@@ -255,18 +318,39 @@ class PhysicalMaintenance:
                 self.operator_deadline = deadline
             if self.entry is None or (self.source == "firebase" and not self.permitted):
                 return
-            if self.permit_ms is not None and stamp < self.permit_ms:
-                return
+            if self.permit_ms is not None:
+                # A pre-permit frame from a fast headset clock cannot arm direct Jog.
+                margin_ms = QUEST_FUTURE_MS if raw_sticks and not self.neutral_seen else 0
+                if stamp < self.permit_ms + margin_ms:
+                    return
             self.command_deadline = deadline
-            if not control["clutch"] or control["mode"] != "jog" or control["home"]:
+            if self.command and raw_sticks != self.raw_sticks:
+                # Changing sender format changes the meaning of a released Grip.
+                self._release()
+                self._require_fresh_neutral()
+                self.command = None
+                self.raw_home_down = False
+                self.raw_sticks = raw_sticks
+                return
+            self.raw_sticks = raw_sticks
+            if raw_sticks:
+                home_press = control["clutch"] and control["home"] and not self.raw_home_down
+                self.raw_home_down = control["home"]
+            else:
+                home_press = control["home"] and (not self.command or not self.command["home"])
+            if raw_sticks and not control["clutch"] and (self.remote_home or self.move_cancelled is not None):
+                self._release()
+            home_action = home_press if raw_sticks else control["home"]
+            release = not raw_sticks and not control["clutch"]
+            if release or control["mode"] != "jog" or home_action:
                 self.center_stop = False
             direction, jog_speed = jog_velocity(control["jog"])
-            centered = control["mode"] == "jog" and not control["home"] and not jog_speed
+            centered = control["mode"] == "jog" and not home_action and not jog_speed
             stream = self.jog_stream
             if stream:
-                if not control["clutch"] or control["mode"] != "jog":
+                if release or control["mode"] != "jog":
                     self._release()
-                elif control["home"] or control["suction"] != self.last_suction_request:
+                elif home_action or self._vacuum_change(control):
                     self._brake_jog("transition")
                 elif centered and not self.remote_home:
                     self._release(centered=True)
@@ -278,12 +362,13 @@ class PhysicalMaintenance:
                 # Heartbeats still renew the lease while the released step is stopping.
                 return
             neutral = (not control["home"] and (not control["clutch"] or self.center_stop)
-                       and (control["mode"] == "hand" or centered))
+                       and (control["mode"] == "hand" or centered)
+                       and (not raw_sticks or self.center_stop or not control["suction"]))
             if neutral and not self.neutral_seen:
                 self.last_suction_request = control["suction"]
                 self.neutral_seen = True
                 self.center_stop = False
-            if not control["clutch"]:
+            if release:
                 self._release()
             elif (not stream and centered and not self.remote_home and self.command
                   and self.command["mode"] == "jog" and not self.command["home"]):
@@ -296,8 +381,7 @@ class PhysicalMaintenance:
                 # Changing coordinate interpretation while gripping requires a fresh grip.
                 self.neutral_seen = neutral
                 self._release()
-            if (self.source == "firebase" and self.neutral_seen and control["clutch"] and control["home"]
-                    and (not self.command or not self.command["home"])):
+            if self.source == "firebase" and self.neutral_seen and control["clutch"] and home_press:
                 # Quest can transmit Home for one frame. Grip and freshness still gate every increment.
                 self.remote_home = True
             self.command = control
@@ -308,11 +392,19 @@ class PhysicalMaintenance:
             try:
                 sample = self.read_remote()
                 if sample["status"] == "ready":
-                    self._accept(sample["control"])
+                    self._accept(sample["control"], raw_sticks=sample.get("input_format") == "quest_sticks")
                 else:
                     with self.cv:
                         if self.permitted:
-                            self._finish("ข้อมูลจอย Firebase หมดอายุหรืออ่านไม่ได้", fault=True)
+                            if sample["status"] in FEED_WAIT_MESSAGES:
+                                self._wait_for_feed(sample["status"])
+                            else:
+                                message = ("Quest ติดตามจอยไม่ครบทั้งสองข้าง" if sample["status"] == "untracked"
+                                           else "รูปแบบข้อมูลจอย Firebase ไม่ถูกต้อง")
+                                self._finish(message, fault=True)
+            except OSError:
+                with self.cv:
+                    self._wait_for_feed("unavailable")
             except Exception:
                 self._finish("อ่านข้อมูลจอย Firebase ไม่สำเร็จ", fault=True)
             self.ending.wait(0.08)
@@ -329,6 +421,21 @@ class PhysicalMaintenance:
             self.reset_confirmed = True
             self.cv.notify_all()
 
+    def _cancel_step(self):
+        self.release_deadline = None
+        self.move_cancelled.set()
+        self.neutral_seen = False
+        self.command = None
+        self.phase = "releasing"
+        self.message = "รอ MG400 ยืนยันการหยุดตามคำสั่งจอย"
+        # Keep the watchdog independent of both the dashboard and Sync.
+        worker = Thread(target=self._cancel_released_move, name="maintenance-release")
+        try:
+            worker.start()
+            self.cancel_worker = worker
+        except RuntimeError as exc:
+            self._finish(f"ส่งคำสั่งหยุดจากจอยไปยัง MG400 ไม่สำเร็จ · {exc}", fault=True)
+
     def _watch(self):
         while not self.ending.is_set():
             with self.cv:
@@ -336,23 +443,11 @@ class PhysicalMaintenance:
                 if now >= self.operator_deadline:
                     self._finish("ขาดสัญญาณจากผู้ควบคุม", fault=True)
                 elif self.command_deadline is not None and now >= self.command_deadline:
-                    self._finish("คำสั่งจอยหมดอายุ", fault=True)
+                    self._expire_command()
                 elif self.move_deadline is not None and now >= self.move_deadline:
                     self._finish("MG400 ไม่ยืนยันคำสั่งเคลื่อนที่ในเวลาที่กำหนด", fault=True)
                 elif self.release_deadline is not None and now >= self.release_deadline:
-                    self.release_deadline = None
-                    self.move_cancelled.set()
-                    self.neutral_seen = False
-                    self.command = None
-                    self.phase = "releasing"
-                    self.message = "รอ MG400 ยืนยันการหยุดตามคำสั่งจอย"
-                    # Keep the watchdog independent of both the dashboard and Sync.
-                    worker = Thread(target=self._cancel_released_move, name="maintenance-release")
-                    try:
-                        worker.start()
-                        self.cancel_worker = worker
-                    except RuntimeError as exc:
-                        self._finish(f"ส่งคำสั่งหยุดจากจอยไปยัง MG400 ไม่สำเร็จ · {exc}", fault=True)
+                    self._cancel_step()
                 if not self.ending.is_set():
                     self.cv.wait(0.02)
         try:
@@ -361,8 +456,14 @@ class PhysicalMaintenance:
             with self.cv:
                 self.error = f"{self.error} · ยืนยันการหยุดไม่ได้: {exc}".strip(" ·")
 
-    def _held(self):
-        return (not self.ending.is_set() and self.neutral_seen and self.command and self.command["clutch"]
+    def _vacuum_change(self, command):
+        # A Quest trigger drives the valve directly. Other sources use the clutch.
+        return (self.raw_sticks or command["clutch"]) and command["suction"] != self.last_suction_request
+
+    def _action_allowed(self):
+        return (not self.ending.is_set() and self.neutral_seen and self.command
+                and (self.command["clutch"] or self._vacuum_change(self.command)
+                     or (self.raw_sticks and jog_velocity(self.command["jog"])[1]))
                 and (self.source == "local" or self.permitted)
                 and monotonic() < min(self.command_deadline, self.operator_deadline))
 
@@ -409,8 +510,12 @@ class PhysicalMaintenance:
             self.anchor = None
             if stream.reason in ("release", "center"):
                 self.command = None
-                self.neutral_seen = False
-                self.neutral_after_ms = time_ns() // 1_000_000
+                self._require_fresh_neutral()
+                if self.raw_sticks and stream.reason == "center" and self.permitted and not self.feed_wait_reason:
+                    # The centered frame already stopped Jog. After controller
+                    # confirmation, a fresh deflection can start it again.
+                    self.neutral_seen = True
+                    self.center_stop = False
             self.phase = "ready"
             self.message = "พร้อมรับคำสั่ง"
             self.cv.notify_all()
@@ -424,7 +529,7 @@ class PhysicalMaintenance:
                 self.move_deadline = monotonic() + MOVE_TIMEOUT
         for _ in range(JOG_LOOKAHEAD):
             with self.cv:
-                if not self._held() or stream.cancelled.is_set():
+                if not self._action_allowed() or stream.cancelled.is_set():
                     return
                 direction, speed = jog_velocity(self.command["jog"])
                 if not speed:
@@ -439,11 +544,18 @@ class PhysicalMaintenance:
                 stream.points.append(target)
                 self.moves_sent += 1
                 self.last_target = target
-                self.jog_speed_pct = speed
+                if not stream.cancelled.is_set():
+                    self.jog_speed_pct = speed
         with self.cv:
             self.cv.wait_for(lambda: stream.cancelled.is_set() or self.ending.is_set(), JOG_PERIOD)
 
     def _pulse(self, suction):
+        with self.cv:
+            if (not self._action_allowed() or self.command["suction"] != suction
+                    or not self._vacuum_change(self.command)):
+                return
+            self.last_suction_request = suction
+            self.suction = None
         channel = 9 if suction else 10
         self.robot.output(channel, True)
         try:
@@ -460,7 +572,7 @@ class PhysicalMaintenance:
             with self.cv:
                 stream = self.jog_stream
                 flush = stream is not None and stream.cancelled.is_set()
-                if not flush and not self._held():
+                if not flush and not self._action_allowed():
                     self.cv.wait(STEP_PERIOD)
                     continue
             if flush:
@@ -470,12 +582,12 @@ class PhysicalMaintenance:
             measured = checked_pose(self.robot.pose())
             with self.cv:
                 self.pose = measured
-                if not self._held() or (stream and stream.cancelled.is_set()):
+                if not self._action_allowed() or (stream and stream.cancelled.is_set()):
                     continue
                 cmd = self.command
                 home_requested = cmd["home"] if self.source == "local" else self.remote_home
                 suction = cmd["suction"]
-                pulse = suction != self.last_suction_request
+                pulse = self._vacuum_change(cmd)
                 free_jog = cmd["mode"] == "jog" and not home_requested and not pulse and jog_velocity(cmd["jog"])[1] != 0
                 if stream and not free_jog:
                     self._brake_jog("transition")
@@ -490,8 +602,6 @@ class PhysicalMaintenance:
                     self.message = "MG400 กำลัง Jog"
                     target = None
                 elif pulse:
-                    self.last_suction_request = suction
-                    self.suction = None
                     self.message = "กำลังส่งพัลส์หัวสุญญากาศ"
                     target = None
                 else:
@@ -535,7 +645,7 @@ class PhysicalMaintenance:
                     self.pose = measured
                     if cancelled:
                         # Discard every grip/neutral sampled before the verified stop.
-                        self.neutral_after_ms = time_ns() // 1_000_000
+                        self._require_fresh_neutral()
                         self.anchor = None
                         self.remote_home = False
                     else:

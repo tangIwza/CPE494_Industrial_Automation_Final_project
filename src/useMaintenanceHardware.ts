@@ -3,6 +3,7 @@ import { jogProfile, type QuestCommand } from './questSimulation.ts';
 import type { Pose } from './types';
 
 type Source = 'local' | 'firebase';
+export type QuestFeedStatus = 'loading' | 'ready' | 'empty' | 'stale' | 'unavailable' | 'unconfigured' | 'invalid' | 'untracked' | 'clock_ahead';
 type StopCause = 'operator' | 'focus' | 'navigation' | 'telemetry' | 'input' | 'remote';
 interface HardwareState {
   active: boolean;
@@ -19,6 +20,11 @@ interface HardwareState {
   neutral_seen?: boolean;
   moves_sent?: number;
   jog_speed_pct?: number;
+}
+
+export function questFeedRequiresStop(status: QuestFeedStatus, control: QuestCommand | null) {
+  const waiting = ['loading', 'empty', 'stale', 'unavailable', 'clock_ahead'].includes(status);
+  return !!control?.estop || (!waiting && (status !== 'ready' || !control));
 }
 
 class HardwareHttpError extends Error {
@@ -52,7 +58,6 @@ export function useMaintenanceHardware(selected: boolean, online: boolean, sourc
   const [state, setState] = useState<HardwareState | null>(null);
   const [armed, setArmed] = useState(false);
   const [arming, setArming] = useState(false);
-  const [permitHeld, setPermitHeld] = useState(false);
   const [message, setMessage] = useState('');
   const [statusReadError, setStatusReadError] = useState('');
   const version = useRef(0);
@@ -77,7 +82,7 @@ export function useMaintenanceHardware(selected: boolean, online: boolean, sourc
     previousClutch.current = false;
     lastLocal.current = null;
     inputPending.current = 0;
-    setArmed(false); setArming(false); setPermitHeld(false);
+    setArmed(false); setArming(false);
     if (reason) setMessage(reason);
     if (previous && cause) {
       if (previous.source === 'local' && last?.clutch) {
@@ -119,16 +124,8 @@ export function useMaintenanceHardware(selected: boolean, online: boolean, sourc
     }
     previousClutch.current = control.clutch;
   }, [write]);
-  const permit = useCallback((enabled: boolean) => {
-    if (session.current?.source !== 'firebase') return;
-    const released = held.current && !enabled;
-    held.current = enabled;
-    setPermitHeld(enabled);
-    write('permit', { held: enabled, seq: ++permitSeq.current }, released);
-  }, [write]);
-
   const arm = useCallback(async () => {
-    if (!selected || !online || session.current || pendingArm.current || document.hidden) return;
+    if (!selected || session.current || pendingArm.current || document.hidden) return;
     const ticket = ++version.current;
     checkStopResult.current = null;
     pendingArm.current = true; setArming(true); setMessage('');
@@ -141,14 +138,35 @@ export function useMaintenanceHardware(selected: boolean, online: boolean, sourc
       }
       session.current = { id: reply.session_id, source };
       previousClutch.current = false; permitSeq.current = 0; held.current = false;
+      if (source === 'firebase') {
+        // Each new session acknowledges a released permit before this click grants it.
+        for (const grant of [false, true]) {
+          held.current = grant;
+          await hardwareRequest('permit', { session_id: reply.session_id, seq: ++permitSeq.current, held: grant }, 1000);
+          if (ticket !== version.current) return;
+          if (document.hidden) {
+            disarm('สิ้นสุดการควบคุมเมื่อออกจากหน้าจอ', 'focus');
+            return;
+          }
+        }
+      }
       setArmed(true);
-      if (source === 'firebase') permit(false);
     } catch (error) {
-      if (ticket === version.current) setMessage('เปิดการควบคุมไม่สำเร็จ · ' + errorText(error));
+      if (ticket === version.current) {
+        const reason = 'เปิดการควบคุมไม่สำเร็จ · ' + errorText(error);
+        if (session.current) disarm(reason, 'input');
+        else setMessage(reason);
+      }
     } finally {
       if (ticket === version.current) { pendingArm.current = false; setArming(false); }
     }
-  }, [online, permit, selected, source]);
+  }, [disarm, selected, source]);
+
+  useEffect(() => {
+    if (!online && source === 'firebase' && (session.current || pendingArm.current)) {
+      disarm('ขาดการเชื่อมต่อกับ backend ของสถานี', 'telemetry');
+    }
+  }, [disarm, online, source]);
 
   useEffect(() => {
     if (!selected) { setState(null); setStatusReadError(''); return; }
@@ -189,14 +207,16 @@ export function useMaintenanceHardware(selected: boolean, online: boolean, sourc
     window.addEventListener('blur', lostFocus); window.addEventListener('pagehide', lostFocus);
     document.addEventListener('visibilitychange', hidden);
     const heartbeat = window.setInterval(() => {
-      if (!document.hidden && session.current?.source === 'firebase') permit(held.current);
+      if (!document.hidden && !pendingArm.current && held.current && session.current?.source === 'firebase') {
+        write('permit', { held: true, seq: ++permitSeq.current }, false);
+      }
     }, 160);
     return () => {
       mounted = false; window.clearTimeout(timer); window.clearInterval(heartbeat);
       window.removeEventListener('blur', lostFocus); window.removeEventListener('pagehide', lostFocus);
       document.removeEventListener('visibilitychange', hidden); disarm('', 'navigation');
     };
-  }, [selected, source, permit, disarm]);
+  }, [selected, source, write, disarm]);
 
-  return { state, armed, arming, permitHeld, message: statusReadError || message, arm, disarm, interrupt, input, permit };
+  return { state, armed, arming, message: statusReadError || message, arm, disarm, interrupt, input };
 }

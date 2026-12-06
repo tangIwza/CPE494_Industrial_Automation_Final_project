@@ -301,8 +301,11 @@ class PhysicalMaintenanceTests(unittest.TestCase):
         home = (260, 70, 80, 365)
         session = self.start(home=home)
         session.submit(self.command())
-        session.submit(self.command(clutch=True, home=True, speed_pct=40))
-        self.until(lambda: self.robot.measured[0] >= 239)
+        def hold_home_until_release_point():
+            session.submit(self.command(clutch=True, home=True, speed_pct=40))
+            return self.robot.measured[0] >= 239
+
+        self.until(hold_home_until_release_point)
         session.submit(self.command())
         self.assertGreater(self.robot.measured[0], origin[0] + maintenance.TRAVEL_LIMIT)
         previous = origin
@@ -357,6 +360,91 @@ class PhysicalMaintenanceTests(unittest.TestCase):
         session.submit(self.command(clutch=True))
         self.until(lambda: self.robot.outputs[-1] == (10, False))
         self.assertEqual(self.robot.outputs, [(9, True), (9, False), (10, True), (10, False)])
+
+    def test_raw_trigger_pulses_once_per_edge_at_rest_without_grip(self):
+        trigger = threading.Event()
+        trigger.set()  # Already held as the station is armed.
+        remote = lambda: {"status": "ready", "input_format": "quest_sticks",
+                          "control": self.command(suction=trigger.is_set())}
+        session = self.start("firebase", remote)
+        session.permit(False, 0)
+        session.permit(True, 1)
+        self.until(lambda: session.command and session.command["suction"])
+        self.assertFalse(session.neutral_seen)
+        self.assertEqual(self.robot.outputs, [])
+
+        trigger.clear()
+        self.until(lambda: session.neutral_seen)
+        self.assertEqual(self.robot.outputs, [])
+        session.permit(True, 2)
+        trigger.set()
+        self.until(lambda: session.status()["suction"] is True)
+        self.assertFalse(session.status()["accepted_clutch"])
+        self.assertEqual(self.robot.outputs, [(9, True), (9, False)])
+        session.permit(True, 3)
+        trigger.clear()
+        self.until(lambda: session.status()["suction"] is False)
+        self.assertEqual(self.robot.outputs, [(9, True), (9, False), (10, True), (10, False)])
+        self.assertEqual(self.robot.moves, [])
+
+    def test_lost_raw_trigger_and_recovery_do_not_release_a_held_item(self):
+        trigger, offline = threading.Event(), threading.Event()
+        def remote():
+            if offline.is_set():
+                return {"status": "unavailable"}
+            return {"status": "ready", "input_format": "quest_sticks", "control": self.command(suction=trigger.is_set())}
+
+        session = self.start("firebase", remote)
+        session.permit(False, 0)
+        session.permit(True, 1)
+        self.until(lambda: session.neutral_seen)
+        session.permit(True, 2)
+        trigger.set()
+        self.until(lambda: session.status()["suction"] is True)
+        session.permit(True, 3)
+        offline.set()
+        self.until(lambda: session.status()["phase"] == "waiting_feed")
+        offline.clear()
+        trigger.clear()  # This is the new neutral baseline after the outage.
+        self.until(lambda: session.neutral_seen)
+        session.stop()
+        self.until(lambda: self.robot.closed)
+        self.assertEqual(self.robot.outputs, [(9, True), (9, False)])
+
+    def test_raw_trigger_during_center_brake_pulses_after_idle_confirmation(self):
+        moving, trigger = threading.Event(), threading.Event()
+        def remote():
+            return {"status": "ready", "input_format": "quest_sticks", "control": self.command(
+                jog={**self.axes, "x": float(moving.is_set())}, suction=trigger.is_set())}
+
+        self.robot.block = True
+        session = self.start("firebase", remote)
+        session.permit(False, 0)
+        session.permit(True, 1)
+        self.until(lambda: session.neutral_seen)
+        session.permit(True, 2)
+        moving.set()
+        self.until(lambda: len(self.robot.moves) == maintenance.JOG_LOOKAHEAD)
+        braking, resume = threading.Event(), threading.Event()
+        cancel = self.robot.cancel_jog
+        def confirm_idle():
+            braking.set()
+            if not resume.wait(.8):
+                raise RuntimeError("test failed to confirm stop")
+            cancel()
+        with patch.object(self.robot, "cancel_jog", side_effect=confirm_idle):
+            moving.clear()
+            try:
+                self.assertTrue(braking.wait(.5))
+                seq = session.seq
+                trigger.set()
+                self.until(lambda: session.seq >= seq + 2)
+                self.assertEqual(self.robot.outputs, [])
+                session.permit(True, 3)
+            finally:
+                resume.set()
+            self.until(lambda: session.status()["suction"] is True)
+            self.assertEqual(self.robot.outputs, [(9, True), (9, False)])
 
     def test_estop_interrupts_blocking_sync_and_latches(self):
         self.robot.block = True
@@ -507,8 +595,58 @@ class PhysicalMaintenanceTests(unittest.TestCase):
         session.permit(True, 1)
         self.assertEqual(session.operator_deadline, permit_expiry)
         remote["status"] = "unavailable"
+        self.until(lambda: session.status()["phase"] == "waiting_feed")
+        self.assertFalse(self.robot.closed)
         self.until(lambda: self.robot.closed)
         self.assertEqual(session.status()["phase"], "fault")
+        self.assertIn("ผู้ควบคุม", session.status()["message"])
+
+    def test_transient_feed_states_wait_while_permit_heartbeat_remains(self):
+        remote = {"status": "ready", "control": self.command()}
+        session = self.start("firebase", lambda: remote)
+        session.permit(False, 0)
+        session.permit(True, 1)
+        remote["control"] = self.command()
+        self.until(lambda: session.neutral_seen)
+        for seq, status in enumerate(("stale", "empty", "clock_ahead", "unavailable", "stale"), start=2):
+            with self.subTest(status=status):
+                remote["status"] = status
+                session.permit(True, seq)
+                time.sleep(.11)
+                self.assertEqual(session.status()["phase"], "waiting_feed")
+                self.assertFalse(session.neutral_seen)
+                self.assertEqual(self.robot.moves, [])
+                self.assertEqual(self.robot.outputs, [])
+                self.assertFalse(self.robot.halted.is_set())
+        remote["status"] = "invalid"
+        self.until(lambda: self.robot.closed)
+        self.assertEqual(session.status()["phase"], "fault")
+
+    def test_loss_cancels_blocked_home_in_waiting_without_replaying_it(self):
+        remote = {"status": "ready", "control": self.command()}
+        session = self.start("firebase", lambda: remote, home=(237, 75, 80, 12))
+        session.permit(False, 0)
+        session.permit(True, 1)
+        remote["control"] = self.command()
+        self.until(lambda: session.neutral_seen)
+        self.robot.block = True
+        remote["control"] = self.command(clutch=True, home=True)
+        self.until(lambda: len(self.robot.moves) == 1)
+        remote["status"] = "unavailable"
+        self.assertTrue(self.robot.cancel_called.wait(.65))
+        self.until(lambda: session.status()["phase"] == "waiting_feed")
+        remote["status"] = "ready"
+        for seq in range(2, 7):
+            session.permit(True, seq)
+            remote["control"] = self.command(clutch=True, home=True, suction=True)
+            time.sleep(.08)
+        self.assertFalse(session.neutral_seen)
+        self.assertEqual(len(self.robot.moves), 1)
+        self.assertEqual(self.robot.outputs, [])
+        remote["control"] = self.command()
+        self.until(lambda: session.neutral_seen)
+        self.assertEqual(session.status()["phase"], "ready")
+        self.assertEqual(len(self.robot.moves), 1)
 
     def test_one_frame_firebase_home_completes_with_fresh_grip_frames(self):
         gripping, request_home = threading.Event(), threading.Event()
@@ -529,6 +667,49 @@ class PhysicalMaintenanceTests(unittest.TestCase):
         session.permit(True, 2)
         self.until(lambda: math.dist(self.robot.measured, home) < 0.001)
         self.until(lambda: not session.remote_home)
+
+    def test_raw_home_requires_a_new_press_with_grip(self):
+        remote = {"status": "ready", "input_format": "quest_sticks", "control": self.command()}
+        session = self.start("firebase", lambda: remote, home=(237, 75, 80, 12))
+        session.permit(False, 0)
+        session.permit(True, 1)
+
+        def send(**values):
+            remote["control"] = self.command(**values)
+            self.until(lambda: session.seq == remote["control"]["seq"])
+
+        def stream_neutral():
+            remote["control"] = self.command()
+            return session.neutral_seen
+
+        self.until(stream_neutral)
+        session.permit(True, 2)
+        send(home=True)
+        send(home=True, clutch=True)
+        self.assertFalse(session.remote_home)
+        self.assertEqual(self.robot.moves, [])
+        send(clutch=True)
+        send(home=True, clutch=True)
+        self.until(lambda: bool(self.robot.moves))
+        self.assertEqual(self.robot.moves[0][0], "MovL")
+        send()
+        self.until(lambda: not session.remote_home)
+
+    def test_fast_headset_neutral_captured_before_permit_cannot_arm_raw_jog(self):
+        remote = {"status": "ready", "input_format": "quest_sticks", "control": self.command()}
+        session = self.start("firebase", lambda: remote)
+        session.permit(False, 0)
+        # Capture a neutral frame just before the operator clicks, with a clock
+        # 200 ms ahead. Only deliver it after the station grants permission.
+        cached = self.command(timestamp_ms=time.time_ns() // 1_000_000 + 200)
+        session.permit(True, 1)
+        remote["control"] = cached
+        self.until(lambda: session.seq == cached["seq"])
+        self.assertFalse(session.neutral_seen)
+        remote["control"] = self.command(timestamp_ms=cached["timestamp_ms"] + 5, jog={**self.axes, "x": 1})
+        self.until(lambda: session.seq == remote["control"]["seq"])
+        self.assertFalse(session.neutral_seen)
+        self.assertEqual(self.robot.moves, [])
 
     def test_home_and_vacuum_wait_for_confirmed_jog_stop(self):
         for action in ("home", "suction"):

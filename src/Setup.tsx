@@ -1,10 +1,11 @@
-import { useState, type FormEvent } from 'react';
-import { CheckCircle2, Cloud, Lock, MapPin, Navigation, Save, Sliders, Square, Zap } from 'lucide-react';
-import type { StationConfig, StationState } from './types';
+import { useEffect, useState, type FormEvent } from 'react';
+import { CheckCircle2, Cloud, Copy, Crosshair, Lock, MapPin, Navigation, Save, Sliders, Square, Zap } from 'lucide-react';
+import type { Pose, StationConfig, StationState } from './types';
 
 type Props = {
   state: StationState;
   online: boolean;
+  visible: boolean;
   onSave: (config: StationConfig) => Promise<void>;
   onMove: (point: string) => Promise<void>;
   onStop: () => Promise<void>;
@@ -22,27 +23,104 @@ const points = [
   ['P8', 'P9', 'หยิบช่อง 5'],
   ['P9', 'P10', 'หยิบช่อง 6'],
   ['P10', 'P11', 'วางชิ้นงานและเปิด DO10'],
-  ['P11', 'P12', 'ผ่านก่อน P12 และกลับมาเปิดสายพาน'],
+  ['P11', 'P12', 'ผ่านขาไปและขากลับจาก P12'],
   ['P12', 'P13', 'ค้าง 1 วินาทีแล้วกลับ P11'],
-  ['P13', 'P14 เดิม', 'ผ่านก่อนไปหยิบโบว์ หลังหยิบโบว์ และหลังปล่อยโบว์'],
+  ['P13', 'P14 เดิม', 'จุดผ่านโบว์ เปิดสายพานเมื่อกลับจาก P11 และจอดหลังคืนโบว์'],
   ['P14', 'P14', 'ผ่านก่อนและหลังวางที่ P10 ทุกชิ้น'],
-  ['P15', '', 'เข้าจากเหนือ P15 10 มม. แล้วลงตรงถึงจุดดูดโบว์ด้วย DO9'],
-  ['P16', '', 'ปล่อยโบว์ด้วย DO10 ไป P13 ที่ 30% แล้วไป P11 ที่ 100%'],
-  ['P17', '', 'จุดผ่านก่อนปล่อยโบว์ ใช้ X/Y/Z จาก P11 และ R จาก P16 ที่บันทึกไว้'],
+  ['P15', '', 'หยิบโบว์ด้วย DO9 และปล่อยคืนด้วย DO10 หลังสายพานเริ่มเดิน'],
+  ['P16', '', 'ถือโบว์ค้างแล้วกลับไป P17 ที่ 30%'],
+  ['P17', '', 'ขาไปต่อที่ P16 ขากลับต่อที่ P11 · ใช้ X/Y/Z ของ P11 และ R ของ P16'],
 ] as const;
 
 const card = 'min-w-0 rounded-xl border border-gray-200 bg-white shadow-sm dark:border-slate-700 dark:bg-slate-900';
 const input = 'h-9 w-full rounded-lg border border-slate-300 bg-white px-2.5 text-right font-mono text-sm text-slate-800 tabular-nums focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 disabled:cursor-not-allowed disabled:bg-slate-50 disabled:text-slate-500 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100 dark:disabled:bg-slate-800';
 
-export default function Setup({ state, online, onSave, onMove, onStop }: Props) {
+type PoseReading = { pose: Pose; mode: StationState['mode']; expires: number };
+const poseFreshMs = 1800;
+
+function isPose(value: unknown): value is Pose {
+  return Array.isArray(value) && value.length === 4 && value.every(Number.isFinite);
+}
+
+function useLivePose(enabled: boolean, mode: StationState['mode']) {
+  const [reading, setReading] = useState<PoseReading | null>(null);
+  const [frameMismatch, setFrameMismatch] = useState(false);
+  useEffect(() => {
+    setReading(null);
+    setFrameMismatch(false);
+    if (!enabled) return;
+    let request: AbortController | null = null;
+    let nextPoll: number;
+    let expiry: number;
+
+    async function poll() {
+      if (document.hidden || request) return;
+      const controller = new AbortController();
+      request = controller;
+      const expires = performance.now() + poseFreshMs;
+      const timeout = window.setTimeout(() => controller.abort(), poseFreshMs);
+      try {
+        const response = await fetch('/api/robot/pose', { cache: 'no-store', signal: controller.signal });
+        if (!response.ok) throw new Error();
+        const sample = await response.json();
+        if (request !== controller) return;
+        const remaining = expires - performance.now();
+        window.clearTimeout(expiry);
+        setFrameMismatch(sample.mode === mode && sample.status === 'unavailable' && sample.reason === 'coordinate_frame');
+        if (sample.status === 'live' && sample.mode === mode && isPose(sample.pose) && remaining > 0) {
+          setReading({ pose: sample.pose, mode, expires });
+          expiry = window.setTimeout(() => setReading(null), remaining);
+        } else {
+          setReading(null);
+        }
+      } catch {
+        if (request === controller) {
+          setReading(null);
+          setFrameMismatch(false);
+        }
+      } finally {
+        window.clearTimeout(timeout);
+        if (request === controller) {
+          request = null;
+          nextPoll = window.setTimeout(poll, 400);
+        }
+      }
+    }
+
+    function cancel() {
+      window.clearTimeout(nextPoll);
+      window.clearTimeout(expiry);
+      request?.abort();
+      request = null;
+    }
+    function visibilityChanged() {
+      cancel();
+      setReading(null);
+      setFrameMismatch(false);
+      if (!document.hidden) void poll();
+    }
+    void poll();
+    document.addEventListener('visibilitychange', visibilityChanged);
+    return () => {
+      cancel();
+      document.removeEventListener('visibilitychange', visibilityChanged);
+    };
+  }, [enabled, mode]);
+  return { currentPose: enabled && reading?.mode === mode && performance.now() < reading.expires ? reading : null, frameMismatch };
+}
+
+export default function Setup({ state, online, visible, onSave, onMove, onStop }: Props) {
   // Keep individual edits while allowing untouched fields to follow server updates.
   const [edits, setEdits] = useState<Record<string, string>>({});
+  const [editingPoints, setEditingPoints] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ text: string; failed: boolean } | null>(null);
   const [sendingPoint, setSendingPoint] = useState<string | null>(null);
   const [stopping, setStopping] = useState(false);
   const [moveError, setMoveError] = useState('');
-  const dirty = Object.keys(edits).length > 0;
+  const { currentPose, frameMismatch } = useLivePose(visible && online, state.mode);
+  const pendingPoints = Object.keys(edits).some(key => key.startsWith('P'));
+  const dirty = (editingPoints && pendingPoints) || edits.conveyor !== undefined || edits.firebase !== undefined;
   const canEdit = online && !state.active && ['stopped', 'fault'].includes(state.phase);
   const disabled = !canEdit || saving || sendingPoint !== null || stopping;
   const config = state.config;
@@ -105,7 +183,24 @@ export default function Setup({ state, online, onSave, onMove, onStop }: Props) 
   }
 
   function coordinate(name: string, axis: number) {
-    return edits[name + axes[axis]] ?? String(config.points[name]?.[axis] ?? '');
+    const draft = editingPoints ? edits[name + axes[axis]] : undefined;
+    return draft ?? String(config.points[name]?.[axis] ?? '');
+  }
+
+  function copyPose(name: string) {
+    if (disabled || !editingPoints || name === 'P17' || document.hidden || !currentPose || performance.now() >= currentPose.expires) return;
+    const { pose } = currentPose;
+    const saved = config.points[name];
+    setEdits(previous => {
+      const next = { ...previous };
+      axes.forEach((axis, i) => {
+        if (pose[i] === saved?.[i]) delete next[name + axis];
+        else next[name + axis] = String(pose[i]);
+      });
+      return next;
+    });
+    const same = saved && pose.every((value, i) => saved[i] === value);
+    setMessage({ text: same ? `พิกัดปัจจุบันตรงกับ ${name} ที่บันทึกไว้` : `ใส่พิกัดปัจจุบันใน ${name} แล้ว · กดบันทึกเพื่อยืนยัน`, failed: false });
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -138,8 +233,8 @@ export default function Setup({ state, online, onSave, onMove, onStop }: Props) 
     setSaving(true);
     try {
       await onSave({ points: poses, conveyor_do: channel, firebase_enabled: firebase });
-      setEdits({});
-      setMessage({ text: 'บันทึกพิกัดและการตั้งค่าแล้ว', failed: false });
+      setEdits(previous => editingPoints ? {} : Object.fromEntries(Object.entries(previous).filter(([key]) => key.startsWith('P'))));
+      setMessage({ text: editingPoints ? 'บันทึกพิกัดและการตั้งค่าแล้ว' : 'บันทึกการตั้งค่าสถานีแล้ว', failed: false });
     } catch (error) {
       setMessage({ text: error instanceof Error ? error.message : 'บันทึกการตั้งค่าไม่สำเร็จ', failed: true });
     } finally {
@@ -149,6 +244,26 @@ export default function Setup({ state, online, onSave, onMove, onStop }: Props) 
 
   return (
     <form id="settings-form" onSubmit={submit} className="min-w-0 space-y-5">
+      <section className={card + ' p-4 sm:p-5'} aria-labelledby="current-pose-title">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 id="current-pose-title" className="flex items-center gap-2 text-base font-bold text-slate-800 dark:text-white">
+            <Crosshair size={18} className="text-blue-600" aria-hidden="true" />
+            {state.mode === 'hardware' ? 'พิกัดแขนกลปัจจุบัน' : 'พิกัดปัจจุบันของตัวจำลอง'}
+          </h2>
+          <span role="status" className={'flex items-center gap-1.5 text-xs font-semibold ' + (currentPose ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-500')}>
+            <span aria-hidden="true" className={'h-2 w-2 rounded-full ' + (currentPose ? 'bg-emerald-500' : 'bg-slate-400')} />
+            {currentPose ? 'อัปเดตสด' : !online ? 'ติดต่อ backend ไม่ได้' : frameMismatch ? 'เลือก User 0 / Tool 0 บน MG400 เพื่ออ่านพิกัด' : state.mode === 'hardware' ? 'รอพิกัดจาก MG400' : 'รอพิกัดจากตัวจำลอง'}
+          </span>
+        </div>
+        <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4 sm:gap-3">
+          {axes.map((axis, i) => <div key={axis} className="min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-700 dark:bg-slate-800">
+            <dt className="text-xs font-semibold text-slate-500">{axis} ({axis === 'R' ? '°' : 'mm'})</dt>
+            <dd title={currentPose ? String(currentPose.pose[i]) : undefined} className="mt-1 font-mono text-lg font-semibold tabular-nums text-slate-800 dark:text-slate-100">
+              {currentPose ? currentPose.pose[i].toFixed(3) : '—'}
+            </dd>
+          </div>)}
+        </dl>
+      </section>
       <section className={card} aria-labelledby="station-config-title">
         <div className="flex items-center justify-between gap-3 border-b border-gray-100 px-4 py-4 dark:border-slate-700 sm:px-5">
           <h2 id="station-config-title" className="flex items-center gap-2 text-base font-bold text-slate-800 dark:text-white">
@@ -194,11 +309,22 @@ export default function Setup({ state, online, onSave, onMove, onStop }: Props) 
             <p className="mt-1 text-xs leading-relaxed text-slate-500">จุดหยิบ P1–P9 อยู่เหนือชิ้นงาน 10 มม. · พิกัดอ้างอิง User 0 / Tool 0</p>
             <p className="mt-1 text-xs text-slate-700 dark:text-slate-300">{state.mode === 'hardware' ? 'ปุ่ม “ไป” จะขยับแขนกลจริงไปยังพิกัดที่บันทึกไว้ทันที' : 'ปุ่ม “ไป” จะจำลองการเคลื่อนไปยังพิกัดที่บันทึกไว้'}</p>
           </div>
+          <label className="ml-auto inline-flex shrink-0 items-center gap-2 text-sm font-semibold text-slate-700 dark:text-slate-100" htmlFor="edit-points">
+            แก้ไขพิกัด
+            <span className="relative inline-flex shrink-0">
+              <input id="edit-points" type="checkbox" role="switch" aria-controls="points-body"
+                className="peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
+                checked={editingPoints} disabled={disabled} onChange={e => { setEditingPoints(e.target.checked); setMessage(null); }} />
+              <span aria-hidden="true" className="h-6 w-11 rounded-full bg-slate-300 transition peer-checked:bg-blue-600 peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2 peer-disabled:opacity-50" />
+              <span aria-hidden="true" className="pointer-events-none absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform peer-checked:translate-x-5" />
+            </span>
+          </label>
           {activePoint && <button type="button" disabled={stopping || state.phase === 'stopping'} onClick={() => void stopMove()}
             className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-red-700 px-3 text-sm font-bold text-white hover:bg-red-800 disabled:opacity-60">
             <Square size={14} fill="currentColor" aria-hidden="true" />หยุดการเคลื่อนที่
           </button>}
           <div role="status" aria-live="polite" className="w-full text-sm font-semibold text-blue-800 empty:hidden dark:text-blue-300">{motionStatus()}</div>
+          {!editingPoints && pendingPoints && <p role="status" className="w-full text-xs text-amber-700 dark:text-amber-400">กำลังแสดงพิกัดที่บันทึกไว้ เปิด “แก้ไขพิกัด” เพื่อกลับไปแก้ไขค่าที่ค้างอยู่</p>}
           {motionError && <p role="alert" className="w-full break-words text-sm font-semibold text-red-700 dark:text-red-400">{motionError}</p>}
         </div>
         <table className="block w-full border-collapse text-left md:table">
@@ -206,7 +332,7 @@ export default function Setup({ state, online, onSave, onMove, onStop }: Props) 
             <tr className="border-y border-slate-200 dark:border-slate-700">
               <th scope="col" className="px-4 py-2.5 sm:px-5">จุดและหน้าที่</th>
               {axes.map(axis => <th key={axis} scope="col" className="px-2 py-2.5 text-right last:pr-5">{axis} ({axis === 'R' ? '°' : 'mm'})</th>)}
-              <th scope="col" className="px-4 py-2.5 text-right">เคลื่อนที่</th>
+              <th scope="col" className="px-4 py-2.5 text-right">จัดการจุด</th>
             </tr>
           </thead>
           <tbody id="points-body" className="block divide-y divide-gray-100 dark:divide-slate-700 md:table-row-group">
@@ -218,24 +344,31 @@ export default function Setup({ state, online, onSave, onMove, onStop }: Props) 
                   {source && source !== name && <span className="ml-2 inline-block text-[11px] text-slate-500">จาก {source} ในภาพ</span>}
                 </th>
                 {axes.map((axis, i) => (
-                  <td key={axis} className="min-w-0 md:w-[13%] md:px-2 md:py-2">
+                  <td key={axis} className="min-w-0 md:w-[11%] md:px-2 md:py-2">
                     <label className="block">
                       <span className="mb-1 block text-[10px] font-semibold text-slate-500 md:hidden">{axis} ({axis === 'R' ? '°' : 'mm'})</span>
                       <input type="number" step="any" name={name + axis} aria-label={name + ' ' + axis} data-point={name}
-                        className={input} readOnly={name === 'P17'} disabled={disabled || name === 'P17'} placeholder="—" value={coordinate(name, i)}
+                        className={input} readOnly={name === 'P17'} disabled={disabled || !editingPoints || name === 'P17'} placeholder="—" value={coordinate(name, i)} title={coordinate(name, i)}
                         onChange={e => edit(name + axis, e.target.value, String(config.points[name]?.[i] ?? ''))} />
                     </label>
                   </td>
                 ))}
                 <td className="col-span-4 text-right md:px-4 md:py-2">
-                  <button type="button" disabled={disabled || hasPendingPose(name) || !config.points[name]}
-                    onClick={() => void moveTo(name)} aria-label={'ไป ' + name}
-                    title={!config.points[name] ? 'ยังไม่มีพิกัดที่บันทึก' : undefined}
-                    className="inline-flex min-h-9 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-blue-200 px-2.5 text-sm font-bold text-blue-800 hover:bg-blue-50 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-45 dark:text-blue-300">
-                    <Navigation size={14} aria-hidden="true" /> ไป {name}
-                  </button>
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <button type="button" disabled={disabled || hasPendingPose(name) || !config.points[name]}
+                      onClick={() => void moveTo(name)} aria-label={'ไป ' + name}
+                      title={!config.points[name] ? 'ยังไม่มีพิกัดที่บันทึก' : undefined}
+                      className="inline-flex min-h-9 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-blue-200 px-2.5 text-sm font-bold text-blue-800 hover:bg-blue-50 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-45 dark:text-blue-300">
+                      <Navigation size={14} aria-hidden="true" /> ไป {name}
+                    </button>
+                    {name !== 'P17' && <button type="button" onClick={() => copyPose(name)} disabled={disabled || !editingPoints || !currentPose}
+                      aria-label={'ใช้พิกัดนี้แก้ไข ' + name} title={'คัดลอก X/Y/Z/R ปัจจุบันลงใน ' + name}
+                      className="inline-flex min-h-9 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 px-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-100 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-45 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-800">
+                      <Copy size={14} aria-hidden="true" /> ใช้พิกัดนี้แก้ไข
+                    </button>}
+                  </div>
                   {hasPendingPose(name) && <span className="mt-1 block text-xs text-amber-700 dark:text-amber-400">
-                    {name === 'P17' ? 'บันทึกการแก้ไข P11 หรือ P16 เพื่ออัปเดต P17' : 'บันทึกก่อนเคลื่อนที่'}
+                    {name === 'P17' ? 'บันทึกพิกัด P11 และ P16 ก่อนเคลื่อนที่' : 'บันทึกก่อนเคลื่อนที่'}
                   </span>}
                   {name === 'P17' && !config.points.P17 && !hasPendingPose(name) && <span className="mt-1 block text-xs text-slate-500">กรอกและบันทึก P11 กับ P16 ให้ครบ</span>}
                 </td>

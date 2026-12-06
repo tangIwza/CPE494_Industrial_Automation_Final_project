@@ -29,14 +29,14 @@ TRANSFER_POSES = {
 
 def pose(point):
     if point == "P17":
-        return [110, 14, 89, -16]  # XYZ of the taught P11, R of the taught P16.
+        return [110, 14, 89, -16]  # P11 XYZ with P16 rotation in the teaching fixture.
     number = int(point[1:])
     return [10 * number, number + 3, 100 - number, -number]
 
 
-def bow_approach(contact):
+def bow_approach(contact, clearance):
     x, y, z, r = contact
-    return (x, y, z + 10, r)
+    return (x, y, z + clearance, r)
 
 
 class RecordingRobot:
@@ -81,7 +81,7 @@ class StationTests(unittest.TestCase):
             if run.stop.is_set():
                 raise Interrupted("Stopped during virtual cycle")
 
-        robot_patch = patch("backend.SimulationRobot", lambda: RecordingRobot(self))
+        robot_patch = patch("backend.SimulationRobot", lambda _position: RecordingRobot(self))
         robot_patch.start()
         self.addCleanup(robot_patch.stop)
         wait_patch = patch.object(Run, "wait", virtual_wait)
@@ -120,14 +120,16 @@ class StationTests(unittest.TestCase):
         self.on_wait = hold
         return entered, release
 
-    def assert_transfer_route(self, pickup_points):
-        route = []
+    def assert_transfer_route(self, pickup_points, point_pose=pose):
+        expected = []
         for point in pickup_points:
-            route.extend((point, "P14", "P10", "P14"))
-        route.extend(("P13", "P15", "P13", "P17", "P16", "P13", "P11", "P12", "P11"))
-        self.assertEqual([event[1] for event in self.trace if event[0] == "MovJ"],
-                         [bow_approach(pose(point)) if point == "P15" else tuple(pose(point))
-                          for point in route])
+            expected.extend(tuple(point_pose(name)) for name in (point, "P14", "P10", "P14"))
+        expected.extend((tuple(point_pose("P13")), bow_approach(point_pose("P15"), 30)))
+        expected.extend(tuple(point_pose(name)) for name in
+                        ("P13", "P17", "P16", "P17", "P11", "P12", "P11", "P13"))
+        expected.append(bow_approach(point_pose("P15"), 10))
+        expected.append(tuple(point_pose("P13")))
+        self.assertEqual([event[1] for event in self.trace if event[0] == "MovJ"], expected)
 
     def test_repeated_slots_follow_exact_pick_drop_and_finishing_sequence(self):
         self.submit("ORD-001", [1, 1, 5])
@@ -145,22 +147,160 @@ class StationTests(unittest.TestCase):
                 ("MovJ", tuple(pose("P14"))),
             ])
         expected.extend([
-            ("MovJ", tuple(pose("P13"))), ("MovJ", bow_approach(pose("P15"))),
+            ("MovJ", tuple(pose("P13"))), ("MovJ", bow_approach(pose("P15"), 30)),
             ("MovL", tuple(pose("P15"))),
             ("DO", 9, True), ("wait", 0.5), ("DO", 9, False),
             ("MovJ", tuple(pose("P13"))), ("MovJ", tuple(pose("P17"))), ("MovJ", tuple(pose("P16"))),
-            ("DO", 10, True), ("wait", 0.5), ("DO", 10, False),
-            ("MovJ", tuple(pose("P13")), 30),
+            ("MovJ", tuple(pose("P17")), 30),
             ("MovJ", tuple(pose("P11"))), ("MovJ", tuple(pose("P12")), 30),
-            ("wait", 1), ("MovJ", tuple(pose("P11"))),
-            ("DO", 6, True), ("wait", 10), ("DO", 6, False),
+            ("wait", 1), ("MovJ", tuple(pose("P11"))), ("MovJ", tuple(pose("P13"))),
+            ("DO", 6, True),
+            ("MovJ", bow_approach(pose("P15"), 10)), ("MovL", tuple(pose("P15"))),
+            ("DO", 10, True), ("wait", 0.5), ("DO", 10, False),
+            ("MovL", bow_approach(pose("P15"), 10)),
+            ("MovJ", tuple(pose("P13"))),
         ])
-        self.assertEqual(self.trace, expected)
+        # Conveyor expiry runs independently of the arm, so its OFF edge may
+        # occur at any point after ON. All motion and valve edges stay ordered.
+        conveyor_off = ("DO", 6, False)
+        self.assertEqual(self.trace.count(conveyor_off), 1)
+        self.assertGreater(self.trace.index(conveyor_off), self.trace.index(("DO", 6, True)))
+        self.assertEqual([event for event in self.trace if event != conveyor_off
+                          and not (event[0] == "wait" and event[1] > 1)], expected)
         self.assertEqual(self.trace.count(("MovJ", tuple(pose("P14")))), 6)
         self.assertEqual(state["next_points"], {1: "P1", 2: "P3", 3: "P5", 4: "P7", 5: "P8", 6: "P9"})
         self.assertEqual(state["history"][0]["status"], "completed")
-        self.assertEqual(state["history"][0]["point"], "P11")
+        self.assertEqual(state["history"][0]["point"], "P13")
         self.assertEqual(state["outputs"], {9: False, 10: False, 6: False})
+
+    def test_quick_bow_return_waits_for_conveyor_before_completing(self):
+        waiting, expire = threading.Event(), threading.Event()
+
+        def hold_conveyor(run, seconds):
+            if 9 < seconds <= 10:
+                waiting.set()
+                if not expire.wait(3):
+                    raise RuntimeError("Test did not release conveyor timer")
+
+        self.on_wait = hold_conveyor
+        self.submit("EARLY", [1])
+        self.station.start()
+        try:
+            self.assertTrue(waiting.wait(2))
+            state = self.station.state()
+            self.assertTrue(state["outputs"][6])
+            self.assertFalse(state["history"])
+            self.assertEqual(self.trace[-2], ("MovJ", tuple(pose("P13"))))
+            self.assertEqual(state["active"]["point"], "P13")
+        finally:
+            expire.set()
+        state = self.wait_state(lambda s: s["history"])
+        self.assertFalse(state["outputs"][6])
+        self.assertEqual(state["history"][0]["status"], "completed")
+
+    def test_conveyor_expires_while_arm_is_still_returning_bow(self):
+        arrived, allow_descent = threading.Event(), threading.Event()
+
+        def hold_descent(kind, target):
+            if (kind == "MovL" and list(target) == pose("P15")
+                    and ("DO", 6, True) in self.trace):
+                arrived.set()
+                if not allow_descent.wait(3):
+                    raise RuntimeError("Test did not release arm")
+
+        self.on_move = hold_descent
+        with patch("backend.CONVEYOR_SECONDS", 0.1):
+            self.submit("LATE", [1])
+            self.station.start()
+            try:
+                self.assertTrue(arrived.wait(2))
+                state = self.wait_state(lambda s: ("DO", 6, False) in self.trace
+                                        and s["outputs"][6] is False)
+                self.assertFalse(state["history"])
+                self.assertEqual(state["active"]["order_id"], "LATE")
+                edges = self.trace[self.trace.index(("DO", 6, True)):]
+                self.assertNotIn(("DO", 10, True), edges)
+            finally:
+                allow_descent.set()
+            state = self.wait_state(lambda s: s["history"])
+        self.assertEqual(state["history"][0]["status"], "completed")
+        after_belt_on = self.trace[self.trace.index(("DO", 6, True)):]
+        self.assertLess(after_belt_on.index(("DO", 6, False)), after_belt_on.index(("DO", 10, True)))
+        self.assertEqual(after_belt_on[-1], ("MovJ", tuple(pose("P13"))))
+
+    def test_final_park_failure_after_conveyor_expires_preserves_next_order(self):
+        parking, reject = threading.Event(), threading.Event()
+
+        def hold_final_park(kind, target):
+            if kind == "MovJ" and tuple(target) == tuple(pose("P13")) and ("DO", 6, True) in self.trace:
+                parking.set()
+                if not reject.wait(3):
+                    raise RuntimeError("Test did not release final move")
+                raise RuntimeError("P13 park rejected")
+
+        self.on_move = hold_final_park
+        self.submit("PARK", [1])
+        self.submit("WAITING", [2])
+        with patch("backend.CONVEYOR_SECONDS", 0.1):
+            self.station.start()
+            try:
+                self.assertTrue(parking.wait(2))
+                state = self.wait_state(lambda s: ("DO", 6, False) in self.trace and not s["outputs"][6])
+                self.assertEqual(state["active"]["order_id"], "PARK")
+                self.assertFalse(state["history"])
+            finally:
+                reject.set()
+            state = self.wait_state(lambda s: s["phase"] == "fault")
+        self.assertEqual(state["history"][0]["status"], "failed")
+        self.assertIn("P13 park rejected", state["error"])
+        self.assertEqual([order["order_id"] for order in state["queue"]], ["WAITING"])
+
+    def test_failed_return_to_p15_stops_belt_and_does_not_release_bow(self):
+        def fail_on_return(kind, target):
+            if kind == "MovL" and list(target) == pose("P15") and ("DO", 6, True) in self.trace:
+                raise RuntimeError("P15 descent rejected")
+
+        self.on_move = fail_on_return
+        self.submit("FAILED-RETURN", [1])
+        self.submit("WAITING", [2])
+        self.station.start()
+        state = self.wait_state(lambda s: s["phase"] == "fault")
+        after_belt_on = self.trace[self.trace.index(("DO", 6, True)):]
+        self.assertIn(("DO", 6, False), after_belt_on)
+        self.assertNotIn(("DO", 10, True), after_belt_on)
+        self.assertNotIn(("MovJ", tuple(pose("P13"))), after_belt_on)
+        self.assertEqual(state["history"][0]["status"], "failed")
+        self.assertIn("P15 descent rejected", state["error"])
+        self.assertEqual([order["order_id"] for order in state["queue"]], ["WAITING"])
+
+    def test_stop_during_bow_return_preserves_queue_and_turns_off_belt(self):
+        entered, halted = threading.Event(), threading.Event()
+
+        def hold_return(kind, target):
+            if kind == "MovJ" and tuple(target) == bow_approach(pose("P15"), 10) and ("DO", 6, True) in self.trace:
+                entered.set()
+                if not halted.wait(3):
+                    raise RuntimeError("Halt did not interrupt the bow return")
+                raise Interrupted("Stopped returning bow")
+
+        self.on_move = hold_return
+        self.submit("STOP-RETURN", [1])
+        self.submit("WAITING", [2])
+        with patch.object(RecordingRobot, "halt", side_effect=halted.set):
+            self.station.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(self.station.state()["outputs"][6])
+                self.station.stop()
+                state = self.wait_state(lambda s: s["phase"] == "stopped")
+            finally:
+                halted.set()
+        after_belt_on = self.trace[self.trace.index(("DO", 6, True)):]
+        self.assertIn(("DO", 6, False), after_belt_on)
+        self.assertNotIn(("DO", 10, True), after_belt_on)
+        self.assertNotIn(("MovJ", tuple(pose("P13"))), after_belt_on)
+        self.assertEqual(state["history"][0]["status"], "interrupted")
+        self.assertEqual([order["order_id"] for order in state["queue"]], ["WAITING"])
 
     def test_all_slots_preserve_independent_next_point_across_restart(self):
         self.submit("FIRST", [1, 2, 3, 4, 5, 6])
@@ -302,8 +442,8 @@ class StationTests(unittest.TestCase):
     def test_restart_recovers_claimed_order_without_automatic_replay(self):
         self.submit("CLAIMED", [3])
         self.submit("STILL-PENDING", [5])
-        self.station.store.claim()
-        self.station.store.progress("CLAIMED", 1, "DO9 ON", "P5")
+        claimed = self.station.store.claim()
+        self.station.store.progress(claimed["seq"], 1, "DO9 ON", "P5")
         self.restart()
         state = self.station.state()
         self.assertEqual(state["phase"], "stopped")
@@ -335,10 +475,10 @@ class StationTests(unittest.TestCase):
             state = self.wait_state(lambda s: s["history"])
             driver.assert_called_once()
         self.assertEqual(state["history"][0]["status"], "completed")
-        self.assertEqual(state["history"][0]["point"], "P11")
+        self.assertEqual(state["history"][0]["point"], "P13")
         self.assert_transfer_route(("P9",))
         self.assertEqual([event for event in self.trace if event[0] == "MovJ" and len(event) == 3],
-                         [("MovJ", tuple(pose("P13")), 30), ("MovJ", tuple(pose("P12")), 30)])
+                         [("MovJ", tuple(pose("P17")), 30), ("MovJ", tuple(pose("P12")), 30)])
 
     def test_upgrade_preserves_taught_poses_and_adds_newly_mapped_p14(self):
         # Model the actual SQLite settings row produced by the 13-point version.
@@ -360,6 +500,7 @@ class StationTests(unittest.TestCase):
         self.station = Station(self.db_path.with_name("fresh.sqlite3"))
         config = self.station.state()["config"]
         points = config["points"]
+        self.assertEqual(set(points), {f"P{i}" for i in range(1, 18)})
         for i, (x, y) in enumerate(PICKUP_XY, 1):
             self.assertEqual(points[f"P{i}"], [x, y, -62, -33 if i <= 5 else -119])
         for name, coords in TRANSFER_POSES.items():
@@ -374,11 +515,9 @@ class StationTests(unittest.TestCase):
             ("MovL", (161.27, 252.20, -72, -33)), ("MovL", (161.27, 252.20, -62, -33)),
             ("MovL", (201.27, 292.20, -72, -33)), ("MovL", (201.27, 292.20, -62, -33)),
             ("MovL", (164, 371, -80, -202)),
+            ("MovL", (164, 371, -80, -202)), ("MovL", (164, 371, -70, -202)),
         ])
-        route = ("P3", "P14", "P10", "P14", "P4", "P14", "P10", "P14",
-                 "P13", "P15", "P13", "P17", "P16", "P13", "P11", "P12", "P11")
-        self.assertEqual([event[1] for event in self.trace if event[0] == "MovJ"],
-                         [(164, 371, -70, -202) if name == "P15" else tuple(points[name]) for name in route])
+        self.assert_transfer_route(("P3", "P4"), points.__getitem__)
 
     def test_legacy_upgrade_fills_only_empty_pickups_and_transfer_points_once(self):
         old_points = dict.fromkeys(POINTS)
@@ -512,21 +651,28 @@ class StationTests(unittest.TestCase):
         self.restart()
         self.assertEqual(self.station.state()["config"], expected)
 
-    def test_p17_tracks_saved_sources_across_restart_and_reteaching(self):
-        old = self.station.state()["config"]
-        old["points"].pop("P17", None)
-        old["points"]["P11"] = [222, 73, 0, -110]
-        old["points"]["P16"] = [350, 70, 76, -279]
+    def test_version_eight_upgrade_restores_derived_point_and_preserves_station_data(self):
+        legacy = self.station.state()["config"]
+        del legacy["points"]["P17"]
+        legacy["points"].update(P4=None, P11=[220, 72, 0, -119], P16=[330, 51.449, 83.426, 66.0425033569336])
+        expected = {**legacy, "points": {**legacy["points"], "P17": [220, 72, 0, 66.0425033569336]}}
+        self.submit("WAITING", [2, 1])
+        self.station.store.picked(1)
+        before = self.station.state()
         with self.station.store.db:
-            self.station.store.db.execute("PRAGMA user_version=6")
-            self.station.store.db.execute("UPDATE settings SET config=? WHERE id=1", (json.dumps(old),))
+            self.station.store.db.execute("PRAGMA user_version=8")
+            self.station.store.db.execute("UPDATE settings SET config=? WHERE id=1", (json.dumps(legacy),))
         self.restart()
-        config = self.station.state()["config"]
-        self.assertEqual(config["points"], {**old["points"], "P17": [222, 73, 0, -279]})
+        after = self.station.state()
+        self.assertEqual(after["config"], expected)
+        self.assertEqual(after["queue"], before["queue"])
+        self.assertEqual(after["next_points"], before["next_points"])
+        self.assertEqual(self.station.store.config(), expected)
 
-        config["points"]["P11"] = [217, 68, -2, -116]
-        config["points"]["P16"] = [352, 78, 74, -281]
-        config["points"]["P17"] = [300, 300, 300, 0]
+    def test_reteaching_sources_recomputes_p17_and_cleared_source_disables_move(self):
+        config = self.station.state()["config"]
+        config["points"].update(P11=[217, 68, -2, -116], P16=[352, 78, 74, -281],
+                                P17=[300, 300, 300, 0])
         self.station.configure(config)
         self.restart()
         self.assertEqual(self.station.state()["config"]["points"]["P17"], [217, 68, -2, -281])
@@ -536,6 +682,99 @@ class StationTests(unittest.TestCase):
                 self.assertIsNone(self.station.state()["config"]["points"]["P17"])
                 with self.assertRaises(StateConflict):
                     self.station.move_to_point("P17")
+
+    def test_reused_paid_id_migrates_and_runs_new_slots_once_across_restart(self):
+        previous = {"order_id": "ORD-001", "status": "paid", "timestamp": "2026-12-04T07:59:45Z", "slots": [5]}
+        current = {**previous, "timestamp": "2026-12-06T08:34:04Z", "slots": [6, 1, 2, 1]}
+        config = self.station.state()["config"]
+        config["firebase_enabled"] = True
+        self.station.configure(config)
+        # Use the production v9 schema, whose order_id column was globally unique.
+        db = self.station.store.db
+        with db:
+            db.execute("DROP TABLE IF EXISTS firebase_finishes")
+            db.execute("DROP TABLE orders")
+            db.execute("""CREATE TABLE orders (
+                seq INTEGER PRIMARY KEY, order_id TEXT UNIQUE NOT NULL, source TEXT NOT NULL,
+                payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
+                item_index INTEGER NOT NULL DEFAULT 0, step TEXT NOT NULL DEFAULT '', point TEXT, error TEXT)""")
+            db.execute("""INSERT INTO orders(seq, order_id, source, payload, status, item_index, step, point, error)
+                          VALUES(12, 'ORD-001', 'firebase', ?, 'interrupted', 1, 'old pickup', 'P8', 'old fault')""",
+                       (json.dumps(previous),))
+            db.execute("""INSERT INTO orders(seq, order_id, source, payload, status)
+                          VALUES(11, 'OLDER', 'firebase', ?, 'completed')""",
+                       (json.dumps({**previous, "order_id": "OLDER"}),))
+            db.execute("PRAGMA user_version=9")
+        self.restart()
+        archive = self.station.state()["history"][0]
+        self.assertEqual((archive["seq"], archive["timestamp"], archive["status"]),
+                         (12, previous["timestamp"], "interrupted"))
+        self.assertEqual(self.station.state()["config"], config)
+        self.assertFalse(self.station.store.enqueue(previous, "firebase"))
+        self.assertIsNone(self.station.store.pending_firebase_finish())
+
+        def respond(_request, timeout):
+            return io.BytesIO(json.dumps(current).encode())
+
+        with patch("backend.LATEST_URL", "https://example.invalid/latest.json"), patch("backend.urlopen", respond):
+            self.station.start()
+            finished = self.wait_state(lambda s: len(s["history"]) == 3)
+            new, old, earlier = finished["history"]
+            self.assertEqual(old, archive)
+            self.assertEqual((earlier["order_id"], earlier["status"]), ("OLDER", "completed"))
+            self.assertGreater(new["seq"], old["seq"])
+            self.assertEqual((new["order_id"], new["timestamp"], new["status"], new["source"], new["slots"]),
+                             ("ORD-001", current["timestamp"], "completed", "firebase", [6, 1, 2, 1]))
+            self.assert_transfer_route(("P9", "P1", "P3", "P2"))
+            self.restart()
+            self.trace.clear()
+            self.station.start()
+            reloaded = self.wait_state(lambda s: s["firebase"]["last_seen"] == "ORD-001")
+            self.assertEqual(reloaded["history"], finished["history"])
+            self.assertEqual(reloaded["queue"], [])
+            self.assertIsNone(reloaded["active"])
+            self.assertIsNone(self.station.store.pending_firebase_finish())
+            self.assertFalse(self.trace)
+            self.station.stop()
+
+    def test_ingress_dedup_preserves_untimed_and_dashboard_order_ids(self):
+        order = {"order_id": "LEGACY", "status": "paid", "slots": [6]}
+        store = self.station.store
+        self.assertTrue(store.enqueue(order, "firebase"))
+        self.assertFalse(store.enqueue({**order, "timestamp": "  "}, "firebase"))
+        self.assertFalse(store.enqueue({**order, "timestamp": "2026-12-06T08:34:04Z"}, "firebase"))
+        with self.assertRaises(StateConflict):
+            self.submit("LEGACY", [2])
+
+        self.submit("MANUAL", [3])
+        self.assertFalse(store.enqueue({**order, "order_id": "MANUAL", "timestamp": "2026-12-06T08:34:04Z"},
+                                       "firebase"))
+        dated = {**order, "order_id": "DATED", "timestamp": "2026-12-06T09:00:00Z"}
+        self.assertTrue(store.enqueue(dated, "firebase"))
+        self.assertFalse(store.enqueue({**dated, "slots": [2, 5]}, "firebase"))
+        self.assertFalse(store.enqueue({**order, "order_id": "DATED"}, "firebase"))
+
+    def test_only_publishable_completed_orders_survive_restart_for_firebase_acknowledgement(self):
+        payload = {"order_id": "ORD-001", "status": "paid", "timestamp": "2026-12-06T08:34:04Z",
+                   "slots": [6, 1, 2, 1], "items": [{"slot": n} for n in (6, 1, 2, 1)]}
+        store = self.station.store
+        for index, (source, result, publish) in enumerate((
+                ("firebase", "completed", False), ("firebase", "interrupted", True),
+                ("firebase", "failed", True), ("dashboard", "completed", True))):
+            self.assertTrue(store.enqueue({**payload, "order_id": f"OTHER-{index}"}, source))
+            store.finish(store.claim()["seq"], result, publish=publish)
+            self.assertIsNone(store.pending_firebase_finish())
+
+        self.assertTrue(store.enqueue(payload, "firebase"))
+        seq = store.claim()["seq"]
+        store.finish(seq, "completed", publish=True)
+        self.assertEqual(store.pending_firebase_finish(), (seq, payload))
+        self.restart()
+        self.assertEqual(self.station.store.pending_firebase_finish(), (seq, payload))
+        self.station.store.ack_firebase_finish(seq)
+        self.restart()
+        self.assertIsNone(self.station.store.pending_firebase_finish())
+        self.assertEqual(self.station.state()["history"][0]["status"], "completed")
 
     def test_poller_recovers_from_invalid_input_and_deduplicates_while_busy(self):
         count = 0

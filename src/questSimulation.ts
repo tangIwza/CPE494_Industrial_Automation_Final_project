@@ -40,6 +40,8 @@ export interface QuestSimulation {
   pose: Axes;
   seq: number | null;
   status: 'idle' | 'jog' | 'hand' | 'uncalibrated' | 'stale' | 'estop' | 'home';
+  inputFormat?: 'quest_sticks';
+  rawNeutralSeen: boolean;
   estopped: boolean;
   clutch: boolean;
   suction: boolean;
@@ -55,7 +57,7 @@ export function createQuestSimulation(nowMs = Date.now()): QuestSimulation {
   return {
     pose: { ...HOME }, seq: null, status: 'idle', estopped: false, clutch: false, suction: false,
     command: null, timestampMs: -Infinity, expiresAt: 0, lastStep: nowMs,
-    handAnchor: null, returningHome: false,
+    handAnchor: null, returningHome: false, rawNeutralSeen: false,
   };
 }
 
@@ -64,7 +66,8 @@ export function haltQuestSimulation(sim: QuestSimulation): void {
   sim.handAnchor = null;
   sim.returningHome = false;
   sim.clutch = false;
-  sim.suction = false;
+  sim.rawNeutralSeen = false;
+  if (sim.inputFormat !== 'quest_sticks') sim.suction = false;
   sim.status = sim.estopped ? 'estop' : 'idle';
 }
 
@@ -76,7 +79,10 @@ export function resetQuestEstop(sim: QuestSimulation, nowMs = Date.now()): boole
   return true;
 }
 
-export function acceptQuestCommand(sim: QuestSimulation, command: QuestCommand, nowMs = Date.now(), ageMs = nowMs - command.timestamp_ms): boolean {
+export function acceptQuestCommand(
+  sim: QuestSimulation, command: QuestCommand, nowMs = Date.now(),
+  ageMs = nowMs - command.timestamp_ms, inputFormat?: 'quest_sticks',
+): boolean {
   stepQuestSimulation(sim, nowMs);
   if (!Number.isFinite(ageMs) || ageMs < -FUTURE_TOLERANCE_MS || ageMs >= FRESH_MS) return false;
   if (command.timestamp_ms < sim.timestampMs) return false;
@@ -91,9 +97,29 @@ export function acceptQuestCommand(sim: QuestSimulation, command: QuestCommand, 
   sim.expiresAt = nowMs + FRESH_MS - Math.max(0, ageMs);
   sim.command = { ...command, jog: { ...command.jog }, hand_mm: { ...command.hand_mm } };
   sim.estopped = sim.estopped || command.estop;
+  sim.inputFormat = inputFormat;
+  if (inputFormat === 'quest_sticks') {
+    const deflected = jogProfile(command.jog).speedPct > 0;
+    // Only a fresh trigger edge after neutral pulses the latching valve.
+    // Releasing an old trigger to establish neutral must not drop a held part.
+    if (!sim.estopped && sim.rawNeutralSeen && previous && previous.suction !== command.suction) {
+      sim.suction = command.suction;
+    }
+    if (!sim.estopped && !command.clutch && !command.home && !command.suction && !deflected) {
+      sim.rawNeutralSeen = true;
+    }
+    sim.clutch = !sim.estopped && sim.rawNeutralSeen && command.clutch;
+    sim.returningHome = sim.clutch && (sim.returningHome || (command.home && !previous?.home));
+    sim.handAnchor = null;
+    if (sim.estopped) sim.status = 'estop';
+    else if (sim.returningHome) sim.status = 'home';
+    else sim.status = sim.rawNeutralSeen && deflected ? 'jog' : 'idle';
+    return true;
+  }
+
+  sim.rawNeutralSeen = false;
   sim.suction = !sim.estopped && command.suction;
   sim.clutch = !sim.estopped && command.clutch;
-
   if (!sim.clutch) {
     sim.status = sim.estopped ? 'estop' : 'idle';
     sim.handAnchor = null;
@@ -127,7 +153,7 @@ export function stepQuestSimulation(sim: QuestSimulation, nowMs = Date.now()): v
     if (!sim.estopped) sim.status = 'stale';
     return;
   }
-  if (!sim.clutch || sim.estopped) return;
+  if (sim.estopped || (!sim.clutch && !(sim.inputFormat === 'quest_sticks' && sim.status === 'jog'))) return;
 
   // A delayed background frame must not make up missed travel in a single jump.
   const seconds = Math.min(elapsedMs, 100) / 1000;

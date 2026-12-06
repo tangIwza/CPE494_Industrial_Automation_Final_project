@@ -60,6 +60,31 @@ class DashboardHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(data)["mode"], "simulation")
         self.assertEqual((await self.request("GET", "/api/unknown"))[0], 404)
 
+    async def test_live_simulation_pose_follows_move_and_remains_at_rest(self):
+        _, data = await self.request("GET", "/api/robot/pose")
+        self.assertEqual(json.loads(data), {"mode": "simulation", "status": "live", "pose": [0, 0, 0, 0]})
+        self.assertEqual((await self.request("POST", "/api/move", {"point": "P11"}))[0], 202)
+        deadline = time.monotonic() + 3
+        while self.station.state()["phase"] != "stopped":
+            self.assertLess(time.monotonic(), deadline)
+            await asyncio.sleep(.03)
+        _, data = await self.request("GET", "/api/robot/pose")
+        self.assertEqual(json.loads(data)["pose"], self.station.state()["config"]["points"]["P11"])
+
+    async def test_live_hardware_pose_while_disarmed_clears_on_lost_feedback(self):
+        self.use_mock_hardware()
+        with patch("backend.read_feedback_pose", side_effect=[(115, 62, -3, 74), TimeoutError()]) as read:
+            with patch("backend.monotonic", return_value=10):
+                _, data = await self.request("GET", "/api/robot/pose")
+                self.assertEqual(json.loads(data), {"mode": "hardware", "status": "live", "pose": [115, 62, -3, 74]})
+                self.assertEqual((await self.request("GET", "/api/robot/pose"))[1], data)
+                read.assert_called_once()
+            with patch("backend.monotonic", return_value=11):
+                _, data = await self.request("GET", "/api/robot/pose")
+                self.assertEqual(json.loads(data), {"mode": "hardware", "status": "unavailable", "pose": None, "reason": "connection"})
+        self.assertEqual(self.station.state()["phase"], "stopped")
+        self.device_factory.assert_not_called()
+
     async def test_actions_preserve_queue_and_status_contracts(self):
         config = self.station.state()["config"]
         config["firebase_enabled"] = False
@@ -107,7 +132,7 @@ class DashboardHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request("PUT", "/api/config", config))[0], 200)
         status, data = await self.request("GET", "/api/state")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(data)["config"]["points"]["P17"], [218, 73, 0, -286])
+        self.assertEqual(json.loads(data)["config"]["points"], {**config["points"], "P17": [218, 73, 0, -286]})
         self.assertEqual((await self.request("POST", "/api/move", {"point": "P17"}))[0], 202)
 
     async def test_move_accepts_only_a_saved_point_name(self):

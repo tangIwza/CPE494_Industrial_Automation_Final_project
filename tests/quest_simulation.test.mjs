@@ -22,6 +22,129 @@ function command(seq, time, fields = {}) {
   };
 }
 
+function rawControls(sim) {
+  let seq = 0;
+  return (time, fields) => {
+    const frame = command(++seq, time, { clutch: false, suction: false, jog: origin, ...fields });
+    assert.equal(acceptQuestCommand(sim, frame, time, 0, 'quest_sticks'), true);
+  };
+}
+
+test('Raw Jog requires a fresh neutral frame at startup and after lost tracking or expired input', () => {
+  const sim = createQuestSimulation(0);
+  const send = rawControls(sim);
+  sim.pose.x = 20;
+  const held = { clutch: true, suction: true, home: true, jog: { ...origin, x: 1 } };
+  send(0, held);
+  send(50, { jog: { ...origin, x: 0.5 } });
+  send(100, { home: true });
+  send(150, held);
+  stepQuestSimulation(sim, 200);
+  assert.equal(sim.pose.x, 20);
+  assert.equal(sim.clutch, false);
+  assert.equal(sim.suction, false);
+  send(250, {});
+  send(300, { clutch: true, jog: { ...origin, z: 1 } });
+  stepQuestSimulation(sim, 400);
+  assert.equal(sim.pose.z, 8);
+
+  haltQuestSimulation(sim); // Untracked or disconnected.
+  send(450, held);
+  stepQuestSimulation(sim, 500);
+  assert.equal(sim.clutch, false);
+  assert.deepEqual(sim.pose, { ...origin, x: 20, z: 8 });
+  send(550, {});
+  send(560, { home: true });
+  send(570, { clutch: true, home: true });
+  assert.equal(sim.status, 'idle'); // A held Home does not become a new press on regrip.
+  send(590, { clutch: true });
+  send(600, { clutch: true, home: true });
+  stepQuestSimulation(sim, 700);
+  assert.equal(sim.pose.x, 18);
+  stepQuestSimulation(sim, 2100); // Lease expired before the next frame.
+  send(2200, held);
+  assert.equal(sim.clutch, false);
+  assert.equal(sim.suction, false);
+});
+
+test('Fresh right trigger edges actuate the simulated valve with either Grip state', () => {
+  const sim = createQuestSimulation(0);
+  const send = rawControls(sim);
+  send(0, {});
+  send(10, { suction: true });
+  assert.equal(sim.suction, true);
+  send(20, { clutch: true, suction: true });
+  assert.equal(sim.suction, true);
+  send(30, {});
+  assert.equal(sim.suction, false);
+  send(40, { clutch: true, suction: true });
+  assert.equal(sim.suction, true);
+  send(50, { clutch: true });
+  assert.equal(sim.suction, false);
+});
+
+test('Held trigger at start, reconnect, E-stop and the first neutral never act as valve edges', () => {
+  const sim = createQuestSimulation(0);
+  const send = rawControls(sim);
+  send(0, { suction: true });
+  assert.equal(sim.suction, false);
+  send(10, {});
+  send(20, { suction: true });
+  haltQuestSimulation(sim);
+  send(30, { suction: true });
+  send(40, {});
+  assert.equal(sim.suction, true); // Establishing neutral cannot release a held part.
+  send(50, { suction: true });
+  send(60, { estop: true });
+  assert.equal(sim.status, 'estop');
+  assert.equal(sim.suction, true); // E-stop never issues a release pulse.
+  send(70, {});
+  assert.equal(resetQuestEstop(sim, 70), true);
+  send(80, {});
+  assert.equal(sim.suction, true);
+  send(90, { suction: true });
+  send(100, {});
+  assert.equal(sim.suction, false);
+});
+
+test('After neutral, raw stick deflection alone drives Jog until center or feed loss', () => {
+  const sim = createQuestSimulation(0);
+  const send = rawControls(sim);
+  const forward = { ...origin, y: 1 };
+  send(0, { jog: forward });
+  stepQuestSimulation(sim, 100);
+  assert.deepEqual(sim.pose, origin);
+  send(101, {});
+  send(110, { jog: forward, home: true, suction: true }); // Home needs Grip, the valve is independent.
+  stepQuestSimulation(sim, 210);
+  assert.equal(sim.clutch, false);
+  assert.equal(sim.status, 'jog');
+  assert.equal(sim.pose.y, 8);
+  send(210, { jog: forward, home: true, suction: true, clutch: true });
+  assert.equal(sim.status, 'jog');
+  assert.equal(sim.suction, true);
+  send(211, { jog: forward });
+  assert.equal(sim.suction, false);
+  stepQuestSimulation(sim, 311);
+  assert.ok(sim.pose.y > 16); // Releasing Grip does not brake the deflected stick.
+  send(311, { jog: { ...origin, y: -1 } });
+  stepQuestSimulation(sim, 411);
+  assert.ok(sim.pose.y < 9);
+  send(411, {});
+  const parked = { ...sim.pose };
+  stepQuestSimulation(sim, 511);
+  assert.equal(sim.status, 'idle');
+  assert.deepEqual(sim.pose, parked);
+  stepQuestSimulation(sim, 2000);
+  send(2010, { jog: forward });
+  stepQuestSimulation(sim, 2090);
+  assert.deepEqual(sim.pose, parked);
+  send(2100, {});
+  send(2110, { jog: forward });
+  stepQuestSimulation(sim, 2210);
+  assert.ok(sim.pose.y > parked.y);
+});
+
 test('Stick deflection maps to speed for all axes, including the diagonal deadband and saturation', () => {
   for (const [axes, expected] of [
     [{ x: 0.099 }, 0], [{ x: 0.09999999999 }, 0], [{ x: -0.1 }, 20], [{ y: 0.55 }, 50],

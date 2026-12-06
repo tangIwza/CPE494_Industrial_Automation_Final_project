@@ -3,16 +3,48 @@
 import math
 import re
 import socket
+import struct
 import threading
 import time
 
 
 DASHBOARD_PORT = 29999  # Enable, robot state and digital outputs
 MOTION_PORT = 30003     # MovJ, MovL and Sync
+FEEDBACK_PORT = 30004   # Receive-only MG400 real-time state
 
 
 class RobotError(RuntimeError):
     """A controller command failed or its outcome could not be confirmed."""
+
+
+class CoordinateFrameError(RobotError):
+    """The reported position uses a different frame from the station's waypoints."""
+
+
+def read_feedback_pose(ip):
+    """Read one new MG400 feedback frame without opening a command channel."""
+    deadline = time.monotonic() + 0.65
+    frame = bytearray()
+    with socket.create_connection((ip, FEEDBACK_PORT), timeout=0.65) as stream:
+        while len(frame) < 1440:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("MG400 feedback timed out")
+            stream.settimeout(remaining)
+            chunk = stream.recv(1440 - len(frame))
+            if not chunk:
+                raise ConnectionError("MG400 disconnected before the complete feedback frame")
+            frame.extend(chunk)
+    # Dobot 4-axis TCP/IP guide, Real-Time Feedback: length, TestValue, User/Tool,
+    # then measured X/Y/Z/R from ToolVectorActual (not ToolVectorTarget).
+    if struct.unpack_from("<H", frame)[0] != 1440 or struct.unpack_from("<Q", frame, 48)[0] != 0x0123456789ABCDEF:
+        raise RobotError("Invalid MG400 feedback frame")
+    if frame[1012] or frame[1013]:
+        raise CoordinateFrameError("Select User 0 / Tool 0 to capture a station waypoint")
+    pose = struct.unpack_from("<4d", frame, 624)
+    if not all(math.isfinite(value) for value in pose):
+        raise RobotError("Invalid measured MG400 coordinates")
+    return pose
 
 
 class DobotConnection:

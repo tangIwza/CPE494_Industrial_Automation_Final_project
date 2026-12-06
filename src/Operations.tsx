@@ -84,8 +84,11 @@ function OrderLog({ state, full }: { state: StationState; full: boolean }) {
             <tr>{['ออเดอร์', 'ลำดับช่อง', 'แหล่งข้อมูล', 'สถานะ'].map(label => <th key={label} className="px-4 py-2.5">{label}</th>)}</tr>
           </thead>
           <tbody className="divide-y divide-gray-100 text-slate-700">
-            {visible.map(order => <tr key={order.order_id}>
-              <td className={cell}><span className="break-all font-mono text-xs font-bold">{order.order_id}</span></td>
+            {visible.map(order => <tr key={order.seq ?? order.order_id}>
+              <td className={cell}>
+                <span className="break-all font-mono text-xs font-bold">{order.order_id}</span>
+                {order.timestamp && <span className="mt-1 block break-all text-xs text-slate-500">{order.timestamp}</span>}
+              </td>
               <td className={cell}><span className="font-mono text-xs">{order.slots.join(' → ')}</span></td>
               <td className={cell}>{order.source === 'firebase' ? 'Firebase' : 'Dashboard'}</td>
               <td className={cell}>

@@ -1,11 +1,46 @@
 from pathlib import Path
+import struct
 import sys
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from dobot_api import HardwareRobot, RobotError
+from dobot_api import CoordinateFrameError, HardwareRobot, RobotError, read_feedback_pose
+
+
+class FeedbackTests(unittest.TestCase):
+    def read_frame(self, frame):
+        stream = MagicMock()
+        stream.__enter__.return_value = stream
+        stream.recv.side_effect = [frame[:100], frame[100:], b""]
+        with patch("dobot_api.socket.create_connection", return_value=stream) as connect:
+            try:
+                return read_feedback_pose("controller.invalid")
+            finally:
+                connect.assert_called_once_with(("controller.invalid", 30004), timeout=0.65)
+                stream.sendall.assert_not_called()
+                stream.__exit__.assert_called_once()
+
+    def test_reads_measured_pose_in_zero_frames(self):
+        frame = bytearray(1440)
+        struct.pack_into("<H", frame, 0, 1440)
+        struct.pack_into("<Q", frame, 48, 0x0123456789ABCDEF)
+        struct.pack_into("<4d", frame, 624, 301.125, 75., -70.625, -203.5)
+        self.assertEqual(self.read_frame(frame), (301.125, 75., -70.625, -203.5))
+        for offset in (1012, 1013):
+            with self.subTest(frame_index=offset):
+                frame[offset] = 1
+                with self.assertRaises(CoordinateFrameError):
+                    self.read_frame(frame)
+                frame[offset] = 0
+        struct.pack_into("<d", frame, 624, float("nan"))
+        with self.assertRaises(RobotError):
+            self.read_frame(frame)
+        with self.assertRaises(RobotError):
+            self.read_frame(bytes(1440))
+        with self.assertRaises(ConnectionError):
+            self.read_frame(frame[:530])
 
 
 class ControllerSocket:

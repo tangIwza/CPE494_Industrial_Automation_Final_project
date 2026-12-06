@@ -5,6 +5,7 @@ Station.start() selects the driver, _worker() opens it and _cycle() runs each or
 import argparse
 import asyncio
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -15,8 +16,8 @@ import os
 from pathlib import Path
 import socket
 import sqlite3
-from threading import Condition, Event, Thread
-from time import time_ns
+from threading import Condition, Event, Lock, Thread
+from time import monotonic, sleep, time_ns
 from urllib.error import HTTPError
 from urllib.request import Request as URLRequest, urlopen
 from uuid import uuid4
@@ -27,11 +28,11 @@ from fastapi.staticfiles import StaticFiles
 import uvicorn
 
 if __package__:
-    from .dobot_api import DASHBOARD_PORT, MOTION_PORT, HardwareRobot
-    from .maintenance_robot import LEASE, PhysicalMaintenance
+    from .dobot_api import DASHBOARD_PORT, MOTION_PORT, CoordinateFrameError, HardwareRobot, RobotError, read_feedback_pose
+    from .maintenance_robot import LEASE, QUEST_FUTURE_MS, PhysicalMaintenance
 else:
-    from dobot_api import DASHBOARD_PORT, MOTION_PORT, HardwareRobot
-    from maintenance_robot import LEASE, PhysicalMaintenance
+    from dobot_api import DASHBOARD_PORT, MOTION_PORT, CoordinateFrameError, HardwareRobot, RobotError, read_feedback_pose
+    from maintenance_robot import LEASE, QUEST_FUTURE_MS, PhysicalMaintenance
 
 # MG400 controller on the robot LAN. The web dashboard listens on localhost.
 ROBOT_IP = "192.168.1.6"
@@ -56,7 +57,8 @@ MAINTENANCE_URL = FIREBASE_BASE + "/maintenance/control.json" if FIREBASE_BASE e
 MAX_RESPONSE_BYTES = 1024 * 1024
 CONTROL_MAX_BYTES = 16 * 1024
 CONTROL_MAX_AGE_MS = 1500
-CONTROL_FUTURE_TOLERANCE_MS = 250
+CONTROL_CLOCK_WAIT_MS = 80  # At most one Quest polling interval.
+CONVEYOR_SECONDS = 10
 
 MAINTENANCE_STOP_REASONS = {
     "operator": "ผู้ใช้กดหยุดการควบคุมหุ่นจริง",
@@ -106,16 +108,25 @@ class Interrupted(Exception):
 
 
 class SimulationRobot:
-    def __init__(self):
+    def __init__(self, position):
         self.cancel = Event()
+        self.position = position
 
     def open(self):
         pass
 
     def move(self, kind, pose, speed_percent=None):
         duration = 0.20 if speed_percent is None else 0.20 * 100 / speed_percent
-        if self.cancel.wait(duration):
-            raise Interrupted("Stopped during simulated travel")
+        origin = self.position.copy()
+        start = monotonic()
+        while True:
+            elapsed = monotonic() - start
+            if elapsed >= duration:
+                self.position[:] = pose
+                return
+            self.position[:] = [a + (b - a) * elapsed / duration for a, b in zip(origin, pose)]
+            if self.cancel.wait(min(0.025, duration - elapsed)):
+                raise Interrupted("Stopped during simulated travel")
 
     def output(self, channel, on):
         if on and self.cancel.is_set():
@@ -147,6 +158,10 @@ class Station:
         self.store = Store(db_path)
         self.mode = "hardware" if hardware else "simulation"
         self.robot_ip = robot_ip
+        self.simulated_position = [0., 0., 0., 0.]
+        self.feedback_lock = Lock()
+        self.feedback_time = -math.inf
+        self.feedback = None
         self.cv = Condition()
         self.run = None
         self.maintenance = None
@@ -162,9 +177,55 @@ class Station:
         self.config = self.store.config()
         self.outputs = self._output_state(None if hardware else False)
         self.firebase = {"url": LATEST_URL, "status": "พักการอ่าน", "last_seen": None}
+        self.finish_worker = None
+        if hardware and FIREBASE_BASE:
+            self.finish_worker = Thread(target=self._publish_finishes, name="firebase-finishes", daemon=True)
+            self.finish_worker.start()
 
     def _output_state(self, value):
         return dict.fromkeys((9, 10, self.config["conveyor_do"]), value)
+
+    def _publish_finishes(self):
+        retry_seconds = 1
+        while True:
+            with self.cv:
+                pending = self.cv.wait_for(lambda: self.closing or self.store.pending_firebase_finish())
+                if self.closing:
+                    return
+                seq, order = pending
+            try:
+                finish_firebase_order(order)
+            except (OSError, ValueError, RecursionError) as exc:
+                with self.cv:
+                    if retry_seconds == 1:
+                        self._log(f"{order['order_id']} · รอส่งผลจบงานไป Firebase · {exc}")
+                    self.cv.wait_for(lambda: self.closing, timeout=retry_seconds)
+                retry_seconds = min(30, retry_seconds * 2)
+            else:
+                with self.cv:
+                    self.store.ack_firebase_finish(seq)
+                    self._log(f"{order['order_id']} · ซิงก์ผลจบงานกับ Firebase แล้ว")
+                retry_seconds = 1
+
+    def live_pose(self):
+        if self.mode == "simulation":
+            return {"mode": self.mode, "status": "live", "pose": self.simulated_position.copy()}
+        # Concurrent Setup tabs share the same recent result. Keep feedback I/O
+        # independent of the station lock and the motion/stop command sockets.
+        with self.feedback_lock:
+            if monotonic() - self.feedback_time >= 0.10:
+                try:
+                    point = read_feedback_pose(self.robot_ip)
+                    self.feedback = {"mode": self.mode, "status": "live", "pose": point}
+                except (OSError, RobotError) as exc:
+                    reason = "connection"
+                    if isinstance(exc, CoordinateFrameError):
+                        reason = "coordinate_frame"
+                    elif isinstance(exc, RobotError):
+                        reason = "invalid_feedback"
+                    self.feedback = {"mode": self.mode, "status": "unavailable", "pose": None, "reason": reason}
+                self.feedback_time = monotonic()
+            return self.feedback
 
     def _log(self, message):
         self.events.appendleft({"time": datetime.now(timezone.utc).isoformat(), "message": message})
@@ -225,12 +286,12 @@ class Station:
                 raise StateConflict(f"{manual_point} ยังไม่มีพิกัดที่บันทึก")
             if self.mode == "hardware":
                 if not manual_point:
-                    missing = [name for name in POINTS if self.config["points"].get(name) is None]
+                    missing = [name for name in TAUGHT_POINTS if self.config["points"].get(name) is None]
                     if missing:
                         raise StateConflict("กรอกพิกัดก่อนเริ่มใช้แขนกลจริง: " + ", ".join(missing))
                 robot = HardwareRobot(self.robot_ip, self.config["conveyor_do"], motion_only=bool(manual_point))
             else:
-                robot = SimulationRobot()
+                robot = SimulationRobot(self.simulated_position)
             run = Run(robot, self.config, manual_point)
             self.run = run
             self.phase = "manual" if manual_point else "starting"
@@ -277,7 +338,8 @@ class Station:
             if home_pose is None:
                 raise StateConflict("บันทึกพิกัด Home ที่ P13 ก่อนเปิด Maintenance")
             robot = HardwareRobot(self.robot_ip, self.config["conveyor_do"], maintenance=True)
-            session = PhysicalMaintenance(robot, maintenance_snapshot, source=source, home_pose=tuple(home_pose))
+            session = PhysicalMaintenance(robot, lambda: maintenance_snapshot(physical=True),
+                                          source=source, home_pose=tuple(home_pose))
             token = uuid4().hex
             worker = Thread(target=self._run_maintenance, args=(session,), name="physical-maintenance")
             self.maintenance = session
@@ -429,7 +491,10 @@ class Station:
     def _finish(self, status, error=None):
         if self.active:
             oid = self.active["order_id"]
-            self.store.finish(oid, status, error)
+            publish = self.mode == "hardware" and self.active["source"] == "firebase"
+            self.store.finish(self.active["seq"], status, error, publish=publish)
+            if publish and status == "completed":
+                self.cv.notify_all()
             self._log(f"{oid} · {status}")
             self.active = None
 
@@ -437,7 +502,7 @@ class Station:
         with self.cv:
             run.wait()
             oid = self.active["order_id"]
-            self.store.progress(oid, index, label, point)
+            self.store.progress(self.active["seq"], index, label, point)
             self.active.update(item_index=index, step=label, point=point)
             self._log(f"{oid} · {label}")
 
@@ -453,18 +518,44 @@ class Station:
         self._step(run, index, f"{kind} {point}{suffix}", point)
         run.robot.move(kind, pose, speed_percent=speed_percent)
 
-    def _pulse(self, run, index, point, channel, seconds):
+    @contextmanager
+    def _output_on(self, run, index, point, channel, seconds):
         self._step(run, index, f"DO{channel} ON · {seconds:g} s", point)
         try:
             run.robot.output(channel, True)
             with self.cv:
                 self.outputs[channel] = True
-            run.wait(seconds)
+            yield
         finally:
             run.robot.output(channel, False)
             with self.cv:
                 self.outputs[channel] = False
                 self._log(f"{self.active['order_id']} · DO{channel} OFF")
+
+    def _pulse(self, run, index, point, channel, seconds):
+        with self._output_on(run, index, point, channel, seconds):
+            run.wait(seconds)
+
+    def _return_bow(self, run, index):
+        self._move(run, index, "P15", dz=10)
+        self._move(run, index, "P15", "MovL")
+        self._pulse(run, index, "P15", 10, 0.5)
+        self._move(run, index, "P15", "MovL", dz=10)
+        self._move(run, index, "P13")
+
+    def _convey_and_return_bow(self, run, index):
+        # Start the return only after the controller acknowledges conveyor ON at P13.
+        # Its OFF deadline is independent of the blocking motion commands.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bow-return") as executor:
+            with self._output_on(run, index, "P13", run.config["conveyor_do"], CONVEYOR_SECONDS):
+                deadline = monotonic() + CONVEYOR_SECONDS
+                returned = executor.submit(self._return_bow, run, index)
+                done, _ = wait([returned], timeout=max(0, deadline - monotonic()))
+                if done:
+                    returned.result()
+                    self._step(run, index, "จอดที่ P13 · รอสายพานหยุด", "P13")
+                    run.wait(max(0, deadline - monotonic()))
+            returned.result()
 
     def _cycle(self, run, order):
         for index, slot in enumerate(order["slots"], 1):
@@ -482,24 +573,25 @@ class Station:
             self._move(run, index, "P14")
         last = len(order["slots"])
         self._move(run, last, "P13")
-        self._move(run, last, "P15", dz=10)
+        self._move(run, last, "P15", dz=30)
         self._move(run, last, "P15", "MovL")
         self._pulse(run, last, "P15", 9, 0.5)
         self._move(run, last, "P13")
         self._move(run, last, "P17")
         self._move(run, last, "P16")
-        self._pulse(run, last, "P16", 10, 0.5)
-        self._move(run, last, "P13", speed_percent=30)
+        self._move(run, last, "P17", speed_percent=30)
         self._move(run, last, "P11")
         self._move(run, last, "P12", speed_percent=30)
         self._step(run, last, "Wait 1 s · P12", "P12")
         run.wait(1)
         self._move(run, last, "P11")
-        self._pulse(run, last, "P11", run.config["conveyor_do"], 10)
+        self._move(run, last, "P13")
+        self._convey_and_return_bow(run, last)
 
     def close(self):
         with self.cv:
             self.closing = True
+            self.cv.notify_all()
             run = self.run
             maintenance_worker = self.maintenance_worker
         try:
@@ -509,6 +601,8 @@ class Station:
                 run.worker.join()
             if maintenance_worker:
                 maintenance_worker.join()
+            if self.finish_worker:
+                self.finish_worker.join()
             with self.cv:
                 self.store.db.close()
 
@@ -568,6 +662,54 @@ def fetch_latest(timeout=5.0):
     return validate_order(payload)
 
 
+def _finish_firebase_copy(url, order, timeout):
+    # Compare and write at the parent node so replacement of the order and edits
+    # to its other fields both invalidate the conditional status change.
+    get = URLRequest(url, headers={"Accept": "application/json", "X-Firebase-ETag": "true"})
+    try:
+        with urlopen(get, timeout=timeout) as response:
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+            etag = response.headers.get("ETag")
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError("Firebase order exceeds the response size limit")
+        current = json.loads(raw)
+        if not isinstance(current, dict) or current.get("status") != "paid":
+            return
+        remote_id = current.get("order_id")
+        slots = current.get("slots")
+        if (not isinstance(remote_id, str) or remote_id.strip() != order["order_id"]
+                or current.get("timestamp") != order.get("timestamp") or slots != order["slots"]
+                or any(type(slot) is not int for slot in slots)):
+            return
+        if not etag or etag.strip() == "*":
+            raise OSError("Firebase did not return a usable ETag")
+        current["status"] = "finish"
+        put = URLRequest(url, method="PUT", data=json.dumps(current).encode(),
+                         headers={"Content-Type": "application/json", "If-Match": etag})
+        with urlopen(put, timeout=timeout):
+            pass
+    except HTTPError as error:
+        error.close()
+        raise
+    except HTTPReadError as error:
+        raise OSError(f"Incomplete Firebase response: {error}") from error
+
+
+def finish_firebase_order(order, timeout=5.0):
+    """Mark matching paid copies finished. The caller retries transport errors and ETag conflicts."""
+    from urllib.parse import quote
+
+    if not FIREBASE_BASE:
+        raise ValueError("Firebase URL is not configured")
+    order = validate_order(order)
+    key = order["order_id"]
+    valid_key = len(key.encode("utf-8")) <= 768 and not any(
+        c in ".$#[]/" or ord(c) < 32 or ord(c) == 127 for c in key)
+    if valid_key:
+        _finish_firebase_copy(f"{FIREBASE_BASE}/orders/{quote(key, safe='')}.json", order, timeout)
+    _finish_firebase_copy(f"{FIREBASE_BASE}/robot_queue/latest.json", order, timeout)
+
+
 def validate_maintenance_control(payload):
     if not isinstance(payload, dict) or payload.get("mode") not in ("jog", "hand"):
         raise ValueError("Invalid maintenance mode")
@@ -606,6 +748,35 @@ def validate_maintenance_control(payload):
     return control
 
 
+def decode_quest_sticks(payload):
+    """Read one raw Touch controller frame into the existing Jog command format."""
+    if payload.get("mode") != "jog":
+        raise ValueError("Raw Quest controllers require Jog mode")
+    left, right = payload.get("left"), payload.get("right")
+    for hand in (left, right):
+        if not isinstance(hand, dict) or not isinstance(hand.get("stick"), dict):
+            raise ValueError("Expected two Quest controllers with sticks")
+        if type(hand.get("tracked")) is not bool:
+            raise ValueError("Expected controller tracking state")
+    grip, trigger = left.get("grip"), right.get("trigger")
+    for value in (grip, trigger):
+        if type(value) not in (int, float) or not 0 <= value <= 1:
+            raise ValueError("Grip and trigger must be in [0, 1]")
+    home, stop, sender_stop = left.get("btn_x"), right.get("btn_b"), payload.get("estop", False)
+    if any(type(value) is not bool for value in (home, stop, sender_stop)):
+        raise ValueError("Expected boolean Quest buttons")
+
+    command = validate_maintenance_control({
+        "mode": "jog", "seq": payload.get("seq"), "timestamp_ms": payload.get("timestamp_ms"),
+        "clutch": grip >= 0.5, "home": home, "estop": stop or sender_stop,
+        "suction": trigger >= 0.5, "speed_pct": payload.get("speed_pct", 20),
+        "jog": {"x": left["stick"].get("x"), "y": left["stick"].get("y"),
+                "z": right["stick"].get("y"), "r": right["stick"].get("x")},
+        "hand_mm": {"x": 0, "y": 0, "z": 0, "r": 0, "calibrated": False},
+    })
+    return command, left["tracked"] and right["tracked"]
+
+
 def maintenance_snapshot(physical: bool = False):
     """Read a controller sample using the freshness window of the selected target."""
     snapshot = {"status": "unconfigured", "control": None, "age_ms": None}
@@ -615,16 +786,32 @@ def maintenance_snapshot(physical: bool = False):
         payload = read_firebase_json(MAINTENANCE_URL, timeout=1.5, limit=CONTROL_MAX_BYTES)
         if payload is None:
             return {**snapshot, "status": "empty"}
-        control = validate_maintenance_control(payload)
+        tracked = True
+        if isinstance(payload, dict) and any(key in payload for key in ("left", "right", "head")):
+            snapshot["input_format"] = "quest_sticks"
+            control, tracked = decode_quest_sticks(payload)
+        else:
+            control = validate_maintenance_control(payload)
     except OSError:
         return {**snapshot, "status": "unavailable"}
     except (ValueError, OverflowError, RecursionError):
         return {**snapshot, "status": "invalid"}
     age_ms = time_ns() // 1_000_000 - control["timestamp_ms"]
-    if age_ms < -CONTROL_FUTURE_TOLERANCE_MS:
-        return {**snapshot, "status": "invalid"}
+    if age_ms < -QUEST_FUTURE_MS:
+        if snapshot.get("input_format") != "quest_sticks":
+            return {**snapshot, "status": "invalid"}
+        # A fast HTTP read can finish just before a raw frame becomes eligible.
+        # Keep the original capture time and recheck both age limits after waiting.
+        wait_ms = -age_ms - QUEST_FUTURE_MS
+        if wait_ms <= CONTROL_CLOCK_WAIT_MS:
+            sleep(wait_ms / 1000)
+            age_ms = time_ns() // 1_000_000 - control["timestamp_ms"]
+        if age_ms < -QUEST_FUTURE_MS:
+            return {**snapshot, "status": "clock_ahead"}
     max_age_ms = round(1000 * LEASE) if physical else CONTROL_MAX_AGE_MS
-    return {"status": "stale" if age_ms >= max_age_ms else "ready",
+    if age_ms < max_age_ms and not tracked and not control["estop"]:
+        return {**snapshot, "status": "untracked", "age_ms": max(age_ms, 0), "max_age_ms": max_age_ms}
+    return {**snapshot, "status": "stale" if age_ms >= max_age_ms else "ready",
             "control": control, "age_ms": max(0, age_ms), "max_age_ms": max_age_ms}
 
 
@@ -661,7 +848,7 @@ def validate_config(data, saved_points):
         raise ValueError("Conveyor DO must be 1–24 and distinct from DO9 and DO10")
     if type(data.get("firebase_enabled")) is not bool:
         raise ValueError("firebase_enabled must be true or false")
-    return {"points": points, "conveyor_do": channel, "firebase_enabled": data["firebase_enabled"]}
+    return {"points": deepcopy(points), "conveyor_do": channel, "firebase_enabled": data["firebase_enabled"]}
 
 
 class Store:
@@ -669,17 +856,9 @@ class Store:
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         with self.db:
-            self.db.executescript("""
-                CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, config TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS cursors (slot INTEGER PRIMARY KEY, position INTEGER NOT NULL);
-                CREATE TABLE IF NOT EXISTS orders (
-                    seq INTEGER PRIMARY KEY, order_id TEXT UNIQUE NOT NULL, source TEXT NOT NULL,
-                    payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
-                    item_index INTEGER NOT NULL DEFAULT 0, step TEXT NOT NULL DEFAULT '',
-                    point TEXT, error TEXT
-                );
-                CREATE INDEX IF NOT EXISTS queue_status ON orders(status, seq);
-            """)
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, config TEXT NOT NULL)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS cursors (slot INTEGER PRIMARY KEY, position INTEGER NOT NULL)")
             defaults = initial_config()
             self.db.execute("INSERT OR IGNORE INTO settings VALUES(1, ?)", (json.dumps(defaults),))
             config = self.config()
@@ -715,14 +894,47 @@ class Store:
                 for name in BOW_POSES:
                     if config["points"].get(name) is None:
                         config["points"][name] = defaults["points"][name]
-            if old_version < 7:
+            if old_version < 8:
+                config["points"] = {name: config["points"].get(name) for name in TAUGHT_POINTS}
+            if old_version < 9:
                 config["points"]["P17"] = bow_transfer_pose(config["points"])
                 self.db.execute("UPDATE settings SET config=? WHERE id=1", (json.dumps(config),))
-                self.db.execute("PRAGMA user_version=7")
+            if old_version < 10:
+                self._migrate_order_timestamps()
+                self.db.execute("PRAGMA user_version=10")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS firebase_finishes (
+                seq INTEGER PRIMARY KEY REFERENCES orders(seq)
+            )""")
             self.db.executemany("INSERT OR IGNORE INTO cursors VALUES(?, 0)", ((s,) for s in SLOT_POINTS))
             self.db.execute("""UPDATE orders SET status='interrupted',
                 error='Process ended during cycle. Check the last step and physical stock.'
                 WHERE status='working'""")
+
+    @staticmethod
+    def _firebase_timestamp(order, source):
+        timestamp = order.get("timestamp")
+        return timestamp.strip() if source == "firebase" and isinstance(timestamp, str) else ""
+
+    def _migrate_order_timestamps(self):
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(orders)")}
+        legacy = bool(columns) and "firebase_timestamp" not in columns
+        if legacy:
+            self.db.execute("ALTER TABLE orders RENAME TO orders_v9")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS orders (
+            seq INTEGER PRIMARY KEY, order_id TEXT NOT NULL, source TEXT NOT NULL,
+            payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
+            item_index INTEGER NOT NULL DEFAULT 0, step TEXT NOT NULL DEFAULT '',
+            point TEXT, error TEXT, firebase_timestamp TEXT NOT NULL DEFAULT '',
+            UNIQUE(order_id, firebase_timestamp)
+        )""")
+        if legacy:
+            fields = "seq, order_id, source, payload, status, item_index, step, point, error"
+            rows = self.db.execute(f"SELECT {fields} FROM orders_v9")
+            self.db.executemany(
+                f"INSERT INTO orders({fields}, firebase_timestamp) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (tuple(row) + (self._firebase_timestamp(json.loads(row["payload"]), row["source"]),) for row in rows))
+            self.db.execute("DROP TABLE orders_v9")
+        self.db.execute("CREATE INDEX IF NOT EXISTS queue_status ON orders(status, seq)")
 
     def config(self):
         return json.loads(self.db.execute("SELECT config FROM settings WHERE id=1").fetchone()[0])
@@ -732,16 +944,26 @@ class Store:
             self.db.execute("UPDATE settings SET config=? WHERE id=1", (json.dumps(config),))
 
     def enqueue(self, order, source):
+        timestamp = self._firebase_timestamp(order, source)
         with self.db:
-            result = self.db.execute("""INSERT INTO orders(order_id, source, payload) VALUES(?, ?, ?)
-                ON CONFLICT(order_id) DO NOTHING""", (order["order_id"], source, json.dumps(order)))
+            # Dashboard and undated orders reserve the whole ID. A dated Firebase
+            # order can reuse it only when every existing occurrence is also dated.
+            result = self.db.execute("""
+                INSERT INTO orders(order_id, source, payload, firebase_timestamp)
+                SELECT :id, :source, :payload, :timestamp
+                WHERE NOT EXISTS (SELECT 1 FROM orders WHERE order_id=:id
+                                  AND (:timestamp='' OR firebase_timestamp=''))
+                ON CONFLICT(order_id, firebase_timestamp) DO NOTHING
+            """, {"id": order["order_id"], "source": source, "payload": json.dumps(order), "timestamp": timestamp})
         return result.rowcount == 1
 
     @staticmethod
     def summary(row):
         info = dict(row)
         info["slots"] = json.loads(info.pop("payload"))["slots"]
-        info.pop("seq")
+        timestamp = info.pop("firebase_timestamp")
+        if timestamp:
+            info["timestamp"] = timestamp
         return info
 
     def orders(self, pending):
@@ -757,14 +979,27 @@ class Store:
             self.db.execute("UPDATE orders SET status='working' WHERE seq=?", (row["seq"],))
         return dict(self.summary(row), status="working")
 
-    def progress(self, order_id, index, step, point):
+    def progress(self, seq, index, step, point):
         with self.db:
-            self.db.execute("UPDATE orders SET item_index=?, step=?, point=? WHERE order_id=?",
-                            (index, step, point, order_id))
+            self.db.execute("UPDATE orders SET item_index=?, step=?, point=? WHERE seq=?",
+                            (index, step, point, seq))
 
-    def finish(self, order_id, status, error=None):
+    def finish(self, seq, status, error=None, *, publish=False):
         with self.db:
-            self.db.execute("UPDATE orders SET status=?, error=? WHERE order_id=?", (status, error, order_id))
+            changed = self.db.execute("UPDATE orders SET status=?, error=? WHERE seq=? AND status='working'",
+                                      (status, error, seq))
+            if publish and status == "completed" and changed.rowcount:
+                self.db.execute("""INSERT INTO firebase_finishes(seq)
+                    SELECT seq FROM orders WHERE seq=? AND source='firebase'""", (seq,))
+
+    def pending_firebase_finish(self):
+        row = self.db.execute("""SELECT seq, payload FROM firebase_finishes JOIN orders USING(seq)
+                                 ORDER BY seq LIMIT 1""").fetchone()
+        return (row["seq"], json.loads(row["payload"])) if row is not None else None
+
+    def ack_firebase_finish(self, seq):
+        with self.db:
+            self.db.execute("DELETE FROM firebase_finishes WHERE seq=?", (seq,))
 
     def next_points(self):
         return {slot: SLOT_POINTS[slot][index] for slot, index in
@@ -852,6 +1087,8 @@ def create_app(station, port, dist=DIST):
     @app.get("/api/state")
     def get_state():
         return station.state()
+
+    app.get("/api/robot/pose")(station.live_pose)
 
     app.get("/api/maintenance/control")(maintenance_snapshot)
 

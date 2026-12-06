@@ -65,46 +65,52 @@ class LatestControl(BaseHTTPRequestHandler):
 
 
 class Controller:
-    """A queued X-axis drive. GetPose reports motion over time, independently of each ACK."""
+    """A queued drive. GetPose reports motion over time, independently of each ACK."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.commands = []
+        self.output_events = []
         self.pending = deque()
-        self.x = 220.
+        self.pose = (220., 72., 0., -119.)
         self.updated = time.monotonic()
 
     def reply(self, channel, command):
         with self.lock:
             self.commands.append((channel, command))
             now = time.monotonic()
+            if channel == "dashboard" and command.startswith("DOExecute("):
+                self.output_events.append((command, now))
             dt, self.updated = now - self.updated, now
             while self.pending:
                 target, speed = self.pending[0]
-                delta = target - self.x
-                if abs(delta) > dt * speed:
-                    self.x += math.copysign(dt * speed, delta)
+                delta = tuple(b - a for a, b in zip(self.pose, target))
+                distance = max(math.hypot(*delta[:3]), abs(delta[3]))
+                if distance > dt * speed:
+                    fraction = dt * speed / distance
+                    self.pose = tuple(a + fraction * d for a, d in zip(self.pose, delta))
                     break
-                self.x = target
-                dt -= abs(delta) / speed
+                self.pose = target
+                dt -= distance / speed
                 self.pending.popleft()
 
             result = ""
             if command.startswith("MovL(") and channel == "motion":
                 x, y, z, r, speed, cp = command[5:-1].split(",")
-                if (float(y), float(z), float(r)) != (72., 0., -119.) or cp != "CP=50":
+                if cp != "CP=50":
                     return f"-1,{{}},{command};"
-                self.pending.append((float(x), int(speed.removeprefix("SpeedL="))))
+                self.pending.append((tuple(map(float, (x, y, z, r))), int(speed.removeprefix("SpeedL="))))
             elif channel != "dashboard":
                 return f"-1,{{}},{command};"
             elif command == "GetPose()":
-                result = f"{self.x:.6f},72,0,-119"
+                result = ",".join(f"{axis:.6f}" for axis in self.pose)
             elif command == "RobotMode()":
                 result = "7" if self.pending else "5"
             elif command == "ResetRobot()":
                 self.pending.clear()
             elif command not in ("EnableRobot()", "SpeedFactor(100)", "User(0)", "Tool(0)",
-                                  "DisableRobot()", "DOExecute(9,0)", "DOExecute(10,0)"):
+                                  "DisableRobot()", "DOExecute(9,0)", "DOExecute(10,0)",
+                                  "DOExecute(9,1)", "DOExecute(10,1)"):
                 return f"-1,{{}},{command};"
             return f"0,{{{result}}},{command};"
 
@@ -174,12 +180,20 @@ class QuestTransportE2E(unittest.TestCase):
             time.sleep(.01)
         self.seq = self.permit_seq = 0
 
-    def write(self, x=0, grip=False, *, seq=None, age_ms=0, estop=False):
+    def write(self, x=0, grip=False, *, seq=None, age_ms=0, estop=False, raw=False, trigger=0,
+              tracked=True, home=False, left_y=0, right_stick=(0, 0)):
         self.seq += 1
-        axes = {"x": x, "y": 0, "z": 0, "r": 0}
         frame = {"seq": self.seq if seq is None else seq, "timestamp_ms": time.time_ns() // 1_000_000 - age_ms,
-                 "mode": "jog", "jog": axes, "hand_mm": {**dict.fromkeys("xyzr", 0), "calibrated": True},
-                 "speed_pct": 20, "clutch": grip, "suction": False, "home": False, "estop": estop}
+                 "mode": "jog", "speed_pct": 20, "clutch": False, "home": False, "suction": False,
+                 "estop": estop, "jog": dict.fromkeys("xyzr", 0)}
+        if raw:
+            frame["left"] = {"tracked": True, "stick": {"x": x, "y": left_y}, "grip": int(grip), "btn_x": home}
+            frame["right"] = {"tracked": tracked, "stick": {"x": right_stick[0], "y": right_stick[1]},
+                              "trigger": trigger, "btn_b": False}
+        else:
+            frame["jog"]["x"] = x
+            frame["clutch"] = grip
+            frame["hand_mm"] = {**dict.fromkeys("xyzr", 0), "calibrated": True}
         self.assertEqual(http_json(self.feed_url, "PUT", frame), frame)
 
     def permit(self, held):
@@ -201,16 +215,95 @@ class QuestTransportE2E(unittest.TestCase):
         self.permit(True)
         self.write(x, grip, **kwargs)
 
-    def arm(self):
-        self.write(1, True)  # A held stick from before arm must not be replayed.
+    def arm(self, *, raw=False, trigger=0):
+        grip = not raw  # Legacy Jog uses Grip; raw Jog uses the stick itself.
+        self.write(1, grip, raw=raw, trigger=trigger)  # Pre-arm inputs must not be replayed.
         self.token = http_json(self.api + "/arm", "POST", {"source": "firebase"})["session_id"]
         self.permit(False)
         self.until(lambda s: s["phase"] == "ready")
-        self.frame(1, True)
-        held = self.until(lambda s: s["accepted_clutch"] is True, lambda: self.frame(1, True))
+        self.frame(1, grip, raw=raw, trigger=trigger)
+        held = self.until(lambda s: s["accepted_clutch"] is grip, lambda: self.frame(1, grip, raw=raw, trigger=trigger))
         self.assertFalse(held["neutral_seen"])
         self.assertEqual(self.controller.log("motion"), [])
-        return self.until(lambda s: s["neutral_seen"], self.frame)
+        return self.until(lambda s: s["neutral_seen"], lambda: self.frame(raw=raw))
+
+    def test_raw_trigger_and_jog_work_without_grip_while_home_stays_grip_gated(self):
+        initial = self.arm(raw=True)
+        self.until(lambda s: s["jog_speed_pct"] == 50 and s["pose"][0] > initial["pose"][0],
+                   lambda: self.frame(.55, raw=True))
+        self.assertTrue(any(c.endswith(",SpeedL=50,CP=50)") for c in self.controller.log("motion")))
+        self.until(lambda s: s["suction"] is True and s["accepted_clutch"] is False,
+                   lambda: self.frame(.55, raw=True, trigger=1, home=True))
+        # The same held X must not start Home on a later Grip press. Holding the
+        # trigger through that change must not pulse the valve a second time.
+        self.until(lambda s: s["accepted_clutch"] is True and s["jog_speed_pct"] == 50,
+                   lambda: self.frame(.55, True, raw=True, trigger=1, home=True))
+        self.assertTrue(all("CP=50" in cmd for cmd in self.controller.log("motion")))
+
+        # Releasing Grip with the stick deflected still jogs. Only centering stops it.
+        self.until(lambda s: s["accepted_clutch"] is False and s["jog_speed_pct"] == 50,
+                   lambda: self.frame(.55, raw=True, trigger=1))
+        self.until(lambda s: s["phase"] == "ready" and s["accepted_clutch"] is False and s["jog_speed_pct"] == 0,
+                   lambda: self.frame(raw=True, trigger=1))
+        stopped_moves = len(self.controller.log("motion"))
+        self.until(lambda s: s["suction"] is False, lambda: self.frame(raw=True, trigger=0))
+        self.assertEqual(len(self.controller.log("motion")), stopped_moves)
+        outputs = self.controller.log("dashboard")
+        self.assertEqual((outputs.count("DOExecute(9,1)"), outputs.count("DOExecute(10,1)")), (1, 1))
+
+    def test_both_raw_sticks_move_all_four_axes_without_grip(self):
+        origin = self.arm(raw=True)["pose"]
+        def all_axes():
+            self.frame(.2, raw=True, left_y=-.3, right_stick=(.4, .5))
+        moved = self.until(lambda s: s["pose"][0] > origin[0] and s["pose"][1] < origin[1]
+                           and s["pose"][2] > origin[2] and s["pose"][3] > origin[3], all_axes)
+        self.assertFalse(moved["accepted_clutch"])
+        self.assertGreater(moved["jog_speed_pct"], 0)
+        self.until(lambda s: s["phase"] == "ready" and not s["jog_speed_pct"], lambda: self.frame(raw=True))
+
+    def test_raw_tracking_loss_stops_an_active_session(self):
+        self.arm(raw=True)
+        self.until(lambda s: s["phase"] == "moving", lambda: self.frame(.55, True, raw=True))
+        self.frame(.55, True, raw=True, tracked=False)
+        self.until(lambda s: s["phase"] == "fault" and not s["active"])
+        self.assertEqual(self.controller.log("dashboard")[-1], "DisableRobot()")
+
+    def test_centered_raw_trigger_alone_sends_two_half_second_tcp_pulses(self):
+        self.arm(raw=True, trigger=1)
+        with self.controller.lock:
+            baseline = len(self.controller.output_events)
+            self.assertFalse(any(cmd.endswith(",1)") for cmd, _ in self.controller.output_events))
+        # Release while the suction coil is still energized. The falling edge
+        # must reach DO10 once the DO9 pulse completes, even with no Jog or Grip.
+        self.until(lambda _: "DOExecute(9,1)" in self.controller.log("dashboard"),
+                   lambda: self.frame(raw=True, trigger=1))
+        released = self.until(lambda s: s["suction"] is False, lambda: self.frame(raw=True, trigger=0))
+        self.assertFalse(released["accepted_clutch"])
+        self.assertEqual(self.controller.log("motion"), [])
+        with self.controller.lock:
+            pulses = self.controller.output_events[baseline:]
+        self.assertEqual([cmd for cmd, _ in pulses], [
+            "DOExecute(9,1)", "DOExecute(9,0)", "DOExecute(10,1)", "DOExecute(10,0)"])
+        for start, end in ((0, 1), (2, 3)):
+            self.assertGreaterEqual(pulses[end][1] - pulses[start][1], .49)
+
+    def test_recovery_neutral_and_disarm_do_not_release_a_held_item(self):
+        self.arm(raw=True)
+        self.until(lambda s: s["suction"] is True, lambda: self.frame(raw=True, trigger=1))
+        self.feed.offline.set()
+        self.until(lambda s: s["phase"] == "waiting_feed", lambda: self.permit(True))
+        self.feed.offline.clear()
+        for _ in range(6):
+            self.frame(raw=True, trigger=1)
+            time.sleep(.075)
+        self.assertFalse(http_json(self.api + "/state")["neutral_seen"])
+        recovered = self.until(lambda s: s["neutral_seen"], lambda: self.frame(raw=True))
+        self.assertTrue(recovered["suction"])
+        http_json(self.api + "/disarm", "POST", {"session_id": self.token, "cause": "operator"})
+        self.until(lambda s: not s["active"])
+        outputs = self.controller.log("dashboard")
+        self.assertEqual(outputs.count("DOExecute(9,1)"), 1)
+        self.assertNotIn("DOExecute(10,1)", outputs)
 
     def test_analog_jog_release_then_quest_repeats_seq(self):
         initial = self.arm()
@@ -238,28 +331,54 @@ class QuestTransportE2E(unittest.TestCase):
         self.frame(.55, True)
         self.until(lambda s: s["jog_speed_pct"] == 50, lambda: self.permit(True))
         accepted_seq = self.seq
-        # Extend the independent browser lease beyond this Quest frame's expiry.
-        # Fresh write times with a repeated Quest seq must not renew the command lease.
-        renew_through = time.monotonic() + .4
+        # Fresh timestamps with a repeated seq cannot renew the command lease.
         def repeat():
-            if time.monotonic() < renew_through:
-                self.permit(True)
+            self.permit(True)
             self.write(1, True, seq=accepted_seq)
-        fault = self.until(lambda s: s["phase"] == "fault" and not s["active"], repeat)
-        self.assertIn("คำสั่งจอย", fault["error"])
-        self.assertEqual(fault["jog_speed_pct"], 0)
+        waiting = self.until(lambda s: s["phase"] == "waiting_feed", repeat)
+        self.assertTrue(waiting["active"])
+        self.assertFalse(waiting["neutral_seen"])
+        self.assertEqual(waiting["jog_speed_pct"], 0)
         self.assertFalse(any(",SpeedL=80," in cmd for cmd in self.controller.log("motion")[count:]))
+        # The independent browser operator lease stays mandatory while waiting.
+        fault = self.until(lambda s: not s["active"] and s["phase"] == "fault")
+        self.assertIn("ผู้ควบคุม", fault["error"])
         self.assertEqual(self.controller.log("dashboard")[-1], "DisableRobot()")
 
-    def test_feed_becomes_unavailable_while_gripped(self):
-        self.arm()
-        self.until(lambda s: s["phase"] == "moving", lambda: self.frame(.55, True))
+    def test_feed_loss_flushes_queue_and_requires_fresh_neutral_then_deflection(self):
+        self.arm(raw=True)
+        self.until(lambda s: s["jog_speed_pct"] == 50, lambda: self.frame(.55, raw=True))
+        resets = self.controller.log("dashboard").count("ResetRobot()")
         self.feed.offline.set()
-        # The independent browser permit already has a fresh lease.
-        fault = self.until(lambda s: s["phase"] == "fault" and not s["active"])
-        self.assertIn("Firebase", fault["error"])
-        self.assertEqual(self.controller.log("dashboard")[-4:],
-                         ["ResetRobot()", "DOExecute(9,0)", "DOExecute(10,0)", "DisableRobot()"])
+        self.until(lambda s: s["phase"] == "waiting_feed" and not s["neutral_seen"]
+                   and self.controller.log("dashboard").count("ResetRobot()") > resets, lambda: self.permit(True))
+        count = len(self.controller.log("motion"))
+        self.feed.offline.clear()
+        # A deflected stick and held tool buttons across reconnect cannot replay.
+        for _ in range(6):
+            self.frame(1, raw=True, home=True, trigger=1)
+            time.sleep(.075)
+        waiting = http_json(self.api + "/state")
+        self.assertTrue(waiting["active"])
+        self.assertFalse(waiting["neutral_seen"])
+        self.assertEqual(waiting["jog_speed_pct"], 0)
+        self.assertEqual(len(self.controller.log("motion")), count)
+        outputs = self.controller.log("dashboard")
+        self.assertEqual(outputs.count("ResetRobot()"), resets + 1)
+        self.assertNotIn("DOExecute(9,1)", outputs)
+        self.assertNotIn("DOExecute(10,1)", outputs)
+        self.assertNotIn("DisableRobot()", outputs)
+        self.until(lambda s: s["phase"] == "ready" and s["neutral_seen"], lambda: self.frame(raw=True))
+        self.assertEqual(len(self.controller.log("motion")), count)
+        self.until(lambda s: s["jog_speed_pct"] == 50 and s["moves_sent"] > waiting["moves_sent"],
+                   lambda: self.frame(.55, raw=True))
+
+    def test_raw_sender_261_ms_ahead_can_jog_in_an_armed_session(self):
+        self.arm(raw=True)
+        moving = self.until(lambda s: s["jog_speed_pct"] == 50,
+                            lambda: self.frame(.55, raw=True, age_ms=-261))
+        self.assertTrue(moving["active"])
+        self.assertTrue(any(",SpeedL=50," in command for command in self.controller.log("motion")))
 
     def test_stale_snapshot_and_remote_estop(self):
         self.write(1, True, age_ms=2000)
