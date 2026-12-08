@@ -90,6 +90,41 @@ class HandoffTests(unittest.TestCase):
                 self.assertEqual(self.station.run is not None, was_running)
         self.assertEqual(self.latest.call_count, 3)
 
+    def test_automatic_station_resumes_on_y_off_and_yields_to_config_pause(self):
+        with patch.object(backend, "LATEST_URL", ""):
+            station = backend.Station(":memory:", hardware=True, automatic_orders=True)
+        self.addCleanup(station.close)
+        station.quest_order_status = Mock(return_value="finish")
+        for enter_settings in (False, True):
+            with self.subTest(enter_settings=enter_settings):
+                with station.cv:
+                    self.assertTrue(station.cv.wait_for(lambda: station.phase == "idle", 3))
+                token = station.arm_quest()
+                with station.cv:
+                    if enter_settings:
+                        station.pause_for_config()
+                    station.release_quest(token, resume_orders=True)
+                    self.assertTrue(station.cv.wait_for(lambda: station.maintenance is None, 3))
+                self.assertEqual(station.run is None, enter_settings)
+        self.assertEqual(station.state()["config_pause"], "paused")
+
+    def test_web_maintenance_returns_to_orders_only_on_clean_exit(self):
+        with patch.object(backend, "LATEST_URL", ""):
+            station = backend.Station(":memory:", hardware=True, automatic_orders=True)
+        self.addCleanup(station.close)
+        for cause, expected in (("operator", "idle"), ("blur", "stopped")):
+            with self.subTest(cause=cause):
+                with station.cv:
+                    self.assertTrue(station.cv.wait_for(lambda: station.phase == "idle", 3))
+                token = station.arm_maintenance("local")
+                self.assertIsNone(station.run)
+                self.assertEqual(station.state()["maintenance_owner"], "web")
+                station.disarm_maintenance(token, cause)
+                with station.cv:
+                    self.assertTrue(station.cv.wait_for(lambda: station.phase == expected, 3))
+        with self.assertRaises(backend.StateConflict):
+            station.arm_maintenance("local")
+
     def test_new_paid_at_commit_leaves_orders_running(self):
         self.idle()
         self.latest.side_effect = ["finish", "paid"]
@@ -110,6 +145,22 @@ class HandoffTests(unittest.TestCase):
         self.assertIsNone(self.station.quest_session_id())
         self.assertIsNotNone(self.station.run)
         self.assertTrue(all(call.kwargs.get("maintenance") is not True for call in self.driver.call_args_list))
+
+    def test_handoff_requires_the_request_capture_or_newer_on_second_read(self):
+        self.idle()
+        capture = time_ns() // 1_000_000
+        sample = {"status": "ready", "input_format": "quest_sticks", "quest_y": True,
+                  "control": {"estop": False, "timestamp_ms": capture - 1}}
+        self.station.quest_sample = Mock(return_value=sample)
+        with self.assertRaises(backend.StateConflict):
+            self.station.arm_quest(valid_until=monotonic() + 2, requested_capture_ms=capture)
+        self.assertIsNone(self.station.quest_session_id())
+        self.assertIsNotNone(self.station.run)
+        with self.station.cv:
+            self.assertTrue(self.station.cv.wait_for(lambda: self.station.phase == "idle", 2))
+        sample["control"]["timestamp_ms"] = capture
+        token = self.station.arm_quest(valid_until=monotonic() + 2, requested_capture_ms=capture)
+        self.assertEqual(self.station.quest_session_id(), token)
 
     def test_fresh_toggle_checks_tracking_and_estop_but_allows_deflected_stick(self):
         frame = {"status": "ready", "input_format": "quest_sticks", "quest_y": True,

@@ -15,6 +15,13 @@ const hand = { ...center, mode: 'hand', hand_mm: { ...zero, calibrated: true } }
 const readyHand = { status: 'ready', age_ms: 10, max_age_ms: 900, input_format: 'quest_sticks',
   control: { ...hand, seq: 20, timestamp_ms: 1000, suction: true, speed_pct: 20 } };
 
+test('a sender counter is optional for raw Quest telemetry while the capture still expires', () => {
+  const raw = { ...readyHand, control: { ...readyHand.control, seq: null } };
+  assert.equal(readQuestFeed(raw, 1050).control, raw.control);
+  assert.equal(readQuestFeed(raw, 1900).control, null);
+  assert.throws(() => readQuestFeed({ ...raw, input_format: undefined }, 1050), SyntaxError);
+});
+
 test('only a fresh parsed Quest command changes the panel mode or can reach the simulator', () => {
   let state = presentQuestFeed(initialFeed, readQuestFeed(readyHand, 1010));
   assert.deepEqual(state.panel, { mode: 'hand', raw: true });
@@ -103,6 +110,8 @@ test('real Hand goal uses the workspace reported by the station and falls back t
   const state = { ...handState, pose: [225.7, 68.5, 131.12, 69.3], hand_robot_origin: [225.7, 68.5, 131.12, 69.3],
     hand_offset: { x: 0, y: 0, z: 100 } };
   assert.equal(firebaseHandFeedback(state, 'ready', hand, true).target.z, 200);
+  const beyond = { ...state, hand_offset: { x: 200, y: 0, z: -250 } };
+  assert.deepEqual(firebaseHandFeedback(beyond, 'ready', hand, true).target, { x: 370, y: 68.5, z: -70 });
   const hardware = { ...state, hand_workspace: { x: [-100, 350], y: [-350, 350], z: [-60, 190] } };
   const feedback = firebaseHandFeedback(hardware, 'ready', hand, true);
   assert.equal(feedback.target.z, 190);

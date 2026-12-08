@@ -30,6 +30,30 @@ function rawControls(sim) {
   };
 }
 
+test('raw Jog and Hand follow new captures across missing, repeated and restarted counters', () => {
+  const sim = createQuestSimulation(0, 'firebase');
+  const frame = (seq, stamp, received, fields = {}) => acceptQuestCommand(sim, command(seq, stamp, {
+    clutch: false, suction: false, jog: origin, ...fields,
+  }), received, received - stamp, 'quest_sticks', true);
+  assert.equal(frame(246, 100, 100), true);
+  assert.equal(frame(246, 200, 200, { jog: { ...origin, x: 1 } }), true);
+  stepQuestSimulation(sim, 300);
+  assert.equal(sim.pose.x, 8);
+  const hand = x => ({ mode: 'hand', hand_mm: { ...origin, calibrated: true, x } });
+  assert.equal(frame(0, 300, 300, hand(21)), true);
+  assert.equal(frame(null, 400, 400, hand(24)), true);
+  const expiry = sim.expiresAt;
+  assert.equal(frame(99, 400, 410, hand(123)), false);
+  assert.equal(frame(100, 399, 420, hand(123)), false);
+  assert.equal(sim.expiresAt, expiry);
+  stepQuestSimulation(sim, 500);
+  assert.equal(sim.pose.x, 11);
+  stepQuestSimulation(sim, expiry);
+  assert.equal(sim.status, 'stale');
+  assert.equal(frame(101, 400, expiry, hand(321)), false);
+  assert.equal(sim.command, null);
+});
+
 test('Raw Jog requires a fresh neutral frame at startup and after lost tracking or expired input', () => {
   const sim = createQuestSimulation(0);
   const send = rawControls(sim);
@@ -216,18 +240,18 @@ test('Firebase Hand honors the workspace box and resets its reference on re-entr
   const send = rawControls(sim);
   const frame = (time, x, clutch, r = 0) => send(time, { mode: 'hand', clutch, speed_pct: 80,
     hand_mm: { ...origin, x, calibrated: true }, jog: { ...origin, r } }, true);
-  sim.pose.x = 348;
+  sim.pose.x = 368;
   frame(0, 200, false);
   frame(10, 200, true);
   for (let i = 1; i <= 6; i++) frame(10 + 100 * i, 300, true);
-  assert.equal(sim.pose.x, 350);
+  assert.equal(sim.pose.x, 370);
   frame(700, -100, false);
   send(710, { mode: 'jog' }, true);
   frame(720, -100, false);
   frame(730, -100, true);
   frame(740, 200, true, 1);
   stepQuestSimulation(sim, 840);
-  assert.equal(sim.pose.x, 350);
+  assert.equal(sim.pose.x, 370);
   assert.equal(sim.pose.r, 7.2);
   stepQuestSimulation(sim, 2300);
   assert.equal(sim.status, 'stale');
@@ -293,7 +317,7 @@ test('raw Hand Home still uses the sender speed preset', () => {
 });
 
 test('Firebase Hand clamps both ends of X/Y/Z in station coordinates and waits for Jog when starting outside', () => {
-  for (const [axis, low, high] of [['x', -100, 350], ['y', -350, 350], ['z', -60, 200]]) {
+  for (const [axis, low, high] of [['x', -100, 370], ['y', -350, 350], ['z', -70, 200]]) {
     for (const [edge, sign] of [[low, -1], [high, 1]]) {
       const sim = createQuestSimulation(0);
       sim.pose[axis] = edge - sign;

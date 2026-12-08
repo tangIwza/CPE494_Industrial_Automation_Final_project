@@ -152,7 +152,7 @@ class DashboardHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.station.state()["phase"], "stopped")
         self.assertEqual((await self.request("POST", "/api/move", {"point": "P12"}))[0], 202)
 
-    def use_mock_hardware(self):
+    def use_mock_hardware(self, *, automatic_orders=False):
         """Keep HTTP, SQLite, session ownership and worker threads real; replace the two devices."""
         hardware = patch("backend.HardwareRobot", autospec=True)
         feed = patch("backend.read_firebase_json")
@@ -165,9 +165,28 @@ class DashboardHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(endpoint.stop)
         self.device = self.device_factory.return_value
         self.device.pose.return_value = (249, 141, 180, 64)
-        self.station = Station(":memory:", hardware=True)
+        self.station = Station(":memory:", hardware=True, automatic_orders=automatic_orders)
         self.addCleanup(self.station.close)
         self.app = create_app(self.station, 8013)
+
+    async def test_hardware_settings_pause_and_resume_from_dashboard(self):
+        with patch("backend.LATEST_URL", ""):
+            self.use_mock_hardware(automatic_orders=True)
+        with self.station.cv:
+            self.assertTrue(self.station.cv.wait_for(lambda: self.station.phase == "idle", 3))
+        config = self.station.state()["config"]
+        self.assertEqual((await self.request("PUT", "/api/config", config))[0], 409)
+        self.assertEqual((await self.request("POST", "/api/config/pause", {}))[0], 200)
+        with self.station.cv:
+            self.assertTrue(self.station.cv.wait_for(lambda: self.station.run is None, 3))
+        status, body = await self.request("GET", "/api/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["config_pause"], "paused")
+        self.assertEqual((await self.request("PUT", "/api/config", {**config, "conveyor_do": 7}))[0], 200)
+        self.assertEqual((await self.request("POST", "/api/config/resume", {}))[0], 200)
+        with self.station.cv:
+            self.assertTrue(self.station.cv.wait_for(lambda: self.station.phase == "idle", 3))
+        self.assertEqual(self.station.run.config["conveyor_do"], 7)
 
     def quest_packet(self, seq, **overrides):
         axes = dict.fromkeys("xyzr", 0)
@@ -218,7 +237,7 @@ class DashboardHTTPTests(unittest.IsolatedAsyncioTestCase):
         maintenance_state = json.loads(data)
         self.assertEqual(maintenance_state["home_pose"], config["points"]["P13"])
         self.assertEqual(maintenance_state["quest_hand_speed_pct"], 80)
-        self.assertEqual(maintenance_state["hand_workspace"], {"x": [-100, 350], "y": [-350, 350], "z": [-60, 200]})
+        self.assertEqual(maintenance_state["hand_workspace"], {"x": [-100, 370], "y": [-350, 350], "z": [-70, 200]})
         self.device.move.assert_not_called()
         self.assertEqual((await self.request("POST", "/api/stop", {}))[0], 200)
         with self.station.cv:

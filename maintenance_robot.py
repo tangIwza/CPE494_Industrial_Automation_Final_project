@@ -12,7 +12,7 @@ STEP_PERIOD = 0.10
 RELEASE_GRACE = 0.15     # finish at most one synchronized increment, else halt the driver
 MOVE_TIMEOUT = 1.0
 TRAVEL_LIMIT = 30.0      # Local web Hand travel and normalized Hand wrist rotation
-HAND_XYZ_LIMITS = ((-100.0, 350.0), (-350.0, 350.0), (-60.0, 200.0))
+HAND_XYZ_LIMITS = ((-100.0, 370.0), (-350.0, 350.0), (-70.0, 200.0))
 QUEST_HAND_SPEED_PCT = 80
 HAND_WRIST_RATE = 90.0   # nominal degrees/second at 100% right-stick speed
 HAND_SETTLE = 0.15       # measured mm or degrees at the target
@@ -393,9 +393,10 @@ class PhysicalMaintenance:
                 self._expire_command()
                 return
             raw_hand = self.source == "firebase" and raw_sticks and control["mode"] == "hand"
+            # Raw Quest frames are identified by capture time. The display counter
+            # can repeat, restart with the headset, or be absent.
             if (stamp < self.start_ms or stamp < self.packet_ms
-                    or ((self.headset_owned or raw_hand) and stamp == self.packet_ms)
-                    or (raw_hand and control["seq"] <= self.seq)):
+                    or (raw_sticks and stamp == self.packet_ms)):
                 return
             margin_ms = 0 if capture_lower_bound else QUEST_FUTURE_MS
             if not -margin_ms / 1000 <= age < LEASE:
@@ -403,8 +404,7 @@ class PhysicalMaintenance:
             if capture_lower_bound and self.permit_ms is not None and stamp <= self.permit_ms:
                 return  # Millisecond timestamps equal to the grant cannot prove a later capture.
             if self.headset_owned:
-                if (self.permit_ms is None or stamp < self.permit_ms + margin_ms
-                        or control["seq"] <= self.seq):
+                if self.permit_ms is None or stamp < self.permit_ms + margin_ms:
                     return
                 # A fresh Y-off must end control even during braking, when no
                 # recovery neutral or held motion command can yet be accepted.
@@ -418,13 +418,16 @@ class PhysicalMaintenance:
                 neutral_cutoff += QUEST_FUTURE_MS
             if stamp <= neutral_cutoff:
                 return
+            seq = control.get("seq")
+            if raw_sticks and seq is None:
+                seq = self.seq
             waiting_for_first_frame = self.headset_owned and capture_lower_bound and not self.permitted
             if self.feed_wait_reason or waiting_for_first_frame:
                 # Record advancing captures while braking. Jog resumes on neutral,
                 # and Hand takes a new reference only after the stop.
-                if stamp <= self.packet_ms or control["seq"] == self.seq:
+                if stamp <= self.packet_ms or (not raw_sticks and seq == self.seq):
                     return
-                self.seq, self.packet_ms = control["seq"], stamp
+                self.seq, self.packet_ms = seq, stamp
                 if self.jog_stream or self.move_cancelled is not None:
                     return
                 if not raw_hand and (control["clutch"] or control["home"] or jog_velocity(control["jog"])[1]
@@ -432,9 +435,9 @@ class PhysicalMaintenance:
                     self.feed_wait_reason = "รับสัญญาณ Quest แล้ว · คืนก้านจอยเข้ากลาง ปล่อยไกทั้งสองข้างและ Grip ซ้าย"
                     return
                 self.feed_wait_reason = None
-            elif control["seq"] <= self.seq:
+            elif not raw_sticks and seq <= self.seq:
                 return
-            self.seq, self.packet_ms = control["seq"], stamp
+            self.seq, self.packet_ms = seq, stamp
             deadline = now + LEASE - max(0, age)
             self.capture_lower_bound = capture_lower_bound
             if self.headset_owned:

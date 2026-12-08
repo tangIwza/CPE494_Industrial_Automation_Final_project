@@ -64,6 +64,20 @@ class MaintenanceFeedTests(unittest.TestCase):
         cmd = self.snapshot(frame)["control"]
         self.assertEqual((cmd["clutch"], cmd["suction"], cmd["home"]), (False, False, False))
 
+    def test_raw_quest_sequence_is_optional_but_capture_time_is_required(self):
+        for mode in ("jog", "hand"):
+            frame = {**self.raw_jog(), "mode": mode, "hand_mm": self.control["hand_mm"]}
+            frame["left"]["btn_y"] = True
+            del frame["seq"]
+            for fields in ({}, {"seq": 0}, {"seq": "unknown"}):
+                with self.subTest(mode=mode, fields=fields):
+                    result = self.snapshot({**frame, **fields}, physical=True)
+                    self.assertEqual(result["status"], "ready")
+                    self.assertIs(result["quest_y"], True)
+                    self.assertEqual(result["control"]["seq"], 0 if fields.get("seq") == 0 else None)
+            self.assertEqual(self.snapshot({**frame, "timestamp_ms": None}, physical=True)["status"], "invalid")
+            self.assertEqual(self.snapshot({**frame, "timestamp_ms": self.now - 900}, physical=True)["status"], "stale")
+
     def test_headset_y_requires_boolean_in_fresh_tracked_raw_frame(self):
         frame = self.raw_jog()
         for value in (True, False):

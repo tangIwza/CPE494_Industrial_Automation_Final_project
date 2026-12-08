@@ -6,6 +6,7 @@ import {
   Send, Square, Trash2, X, Zap,
 } from 'lucide-react';
 import type { StationState } from './types';
+import { gemSlots } from './gemSlots';
 
 interface OperationsProps {
   state: StationState;
@@ -14,15 +15,6 @@ interface OperationsProps {
   onSubmitOrder: (slots: number[], orderId: string) => Promise<void>;
   page?: 'control' | 'logs';
 }
-
-const slots = [
-  { name: 'Sapphire กลม', points: 'P1 / P2', color: 'bg-blue-100 text-blue-700', accent: 'border-l-blue-500' },
-  { name: 'Emerald เขียว', points: 'P3 / P4', color: 'bg-emerald-100 text-emerald-700', accent: 'border-l-emerald-500' },
-  { name: 'Ruby กลม', points: 'P5 / P6', color: 'bg-rose-100 text-rose-700', accent: 'border-l-rose-500' },
-  { name: 'Sapphire Round', points: 'P7', color: 'bg-blue-100 text-blue-700', accent: 'border-l-blue-500' },
-  { name: 'Ruby Round', points: 'P8', color: 'bg-rose-100 text-rose-700', accent: 'border-l-rose-500' },
-  { name: 'Emerald Round', points: 'P9', color: 'bg-emerald-100 text-emerald-700', accent: 'border-l-emerald-500' },
-];
 
 const phaseText: Record<string, string> = {
   stopped: 'หยุดอยู่', starting: 'กำลังเริ่มระบบ', idle: 'รอออเดอร์', working: 'กำลังหยิบชิ้นงาน',
@@ -125,6 +117,7 @@ export default function Operations({ state, online, onCommand, onSubmitOrder, pa
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
   const real = state.mode === 'hardware';
   const canStart = ['stopped', 'fault'].includes(state.phase);
+  const configHeld = state.config_pause === 'paused' || state.config_pause === 'pending';
   const active = state.active;
 
   function changeDraft(next: number[]) {
@@ -132,13 +125,13 @@ export default function Operations({ state, online, onCommand, onSubmitOrder, pa
     setDraft(next);
   }
   async function submit() {
-    if (!online || !draft.length || sending) return;
+    if (!online || !draft.length || sending || configHeld) return;
     id.current ??= `TEST-${crypto.randomUUID()}`;
     const orderId = id.current;
     setSending(true);
     try {
       await onSubmitOrder([...draft], orderId);
-      setMessage({ text: `ส่งออเดอร์ ${orderId} เข้าคิวแล้ว${canStart ? ' · กดเริ่มระบบเพื่อเดินงาน' : ''}`, error: false });
+      setMessage({ text: `ส่งออเดอร์ ${orderId} เข้าคิวแล้ว${!real && canStart ? ' · กดเริ่มระบบจำลองเพื่อเดินงาน' : ''}`, error: false });
       changeDraft([]);
     } catch (error) {
       setMessage({ text: error instanceof Error ? error.message : 'ส่งออเดอร์ไม่สำเร็จ', error: true });
@@ -172,13 +165,19 @@ export default function Operations({ state, online, onCommand, onSubmitOrder, pa
             {real ? <Cpu size={23} /> : <FlaskConical size={23} />}
           </span>
           <div className="min-w-0"><span className="block text-base font-bold text-slate-800">{real ? 'ควบคุมแขนกลจริง' : 'เครื่องจำลอง'}</span>
-            <span className="block text-xs text-slate-500">{real ? 'คำสั่งจากหน้านี้ส่งไปยัง Dobot MG400' : 'คำสั่งจากหน้านี้ทำงานในโหมดจำลอง'}</span>
+            <span className="block text-xs text-slate-500">{!real ? 'คำสั่งจากหน้านี้ทำงานในโหมดจำลอง'
+              : state.config_pause === 'pending' ? 'กำลังรอพักสถานีเพื่อตั้งค่า'
+              : state.config_pause === 'paused' ? 'พักรับออเดอร์เพื่อตั้งค่า'
+              : state.phase === 'maintenance' ? 'รอออกจาก Maintenance เพื่อกลับมารับออเดอร์'
+              : canStart ? 'หยุดรับออเดอร์อยู่'
+              : 'Dobot MG400 รับออเดอร์อัตโนมัติ'}</span>
           </div>
         </div>
-        <div className="grid grid-cols-2 gap-2">
-          <button id="start" className={`${buttonBase} bg-emerald-600 text-white hover:bg-emerald-700`} disabled={!online || !canStart || command !== null} onClick={() => void control('start')}>
-            <Play size={17} fill="currentColor" />{real ? 'เริ่มแขนกลจริง' : 'เริ่มระบบจำลอง'}
-          </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {real && (canStart || configHeld) && <a href="#setup" className={`${buttonBase} border border-slate-200 text-blue-900 hover:bg-slate-50`}>ไปที่ตั้งค่าสถานี <ArrowRight size={15} /></a>}
+          {!real && <button id="start" className={`${buttonBase} bg-emerald-600 text-white hover:bg-emerald-700`} disabled={!online || !canStart || command !== null} onClick={() => void control('start')}>
+            <Play size={17} fill="currentColor" />เริ่มระบบจำลอง
+          </button>}
           <button id="stop" className={`${buttonBase} bg-slate-700 text-white hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-600`}
             disabled={!online || ['stopped', 'stopping', 'fault'].includes(state.phase) || command === 'stop'} onClick={() => void control('stop')}>
             <Square size={15} fill="currentColor" />หยุดระบบ
@@ -199,7 +198,7 @@ export default function Operations({ state, online, onCommand, onSubmitOrder, pa
         <Heading accent="bg-amber-500">สร้างออเดอร์ทดสอบ</Heading>
         <p className="mb-3 mt-1.5 text-sm text-slate-500">กดช่องตามลำดับที่ต้องการหยิบ กดช่องเดิมซ้ำเพื่อเพิ่มชิ้น</p>
         <div id="slots" className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-          {slots.map((slot, index) => {
+          {gemSlots.map((slot, index) => {
             const n = index + 1;
             return <button type="button" key={n} disabled={sending} aria-label={`เพิ่มช่อง ${n} ${slot.name}`}
               className={`group min-w-0 rounded-xl border border-slate-200 border-l-4 bg-white p-2.5 text-left transition hover:border-blue-400 hover:bg-blue-50/40 focus-visible:ring-2 focus-visible:ring-blue-600 disabled:opacity-50 sm:p-3 ${slot.accent}`}
@@ -207,7 +206,7 @@ export default function Operations({ state, online, onCommand, onSubmitOrder, pa
               <span className="flex items-center gap-2"><span className={`grid h-7 w-7 place-items-center rounded-lg ${slot.color}`}><Gem size={16} /></span>
                 <span className="text-sm font-bold text-slate-800">ช่อง {n}</span><Plus size={13} className="ml-auto text-slate-400 group-hover:text-blue-700" /></span>
               <span className="mt-2 block text-xs font-semibold leading-tight text-slate-700">{slot.name}</span>
-              <span className="mt-1 block text-[11px] leading-tight text-slate-500"><span className="font-mono">{slot.points}</span>{index < 3 && <> · ถัดไป <b className="text-blue-800 dark:text-blue-300">{state.next_points[n]}</b></>}</span>
+              <span className="mt-1 block text-[11px] leading-tight text-slate-500"><span className="font-mono">{slot.points.join(' / ')}</span>{slot.points.length > 1 && <> · ถัดไป <b className="text-blue-800 dark:text-blue-300">{state.next_points[n]}</b></>}</span>
             </button>;
           })}
         </div>
@@ -218,14 +217,15 @@ export default function Operations({ state, online, onCommand, onSubmitOrder, pa
             {draft.length ? draft.map((n, i) =>
               <button key={i} disabled={sending} type="button" aria-label={`ลบชิ้นที่ ${i + 1} ช่อง ${n}`}
                 onClick={() => changeDraft(draft.filter((_, index) => index !== i))}
-                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-bold ${slots[n-1].color}`}>{n}<X size={11} /></button>
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-bold ${gemSlots[n-1].color}`}>{n}<X size={11} /></button>
             ) : <span className="text-sm text-slate-500">ยังไม่ได้เลือกช่อง</span>}
           </div>
         </div>
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
           <button disabled={!draft.length || sending} onClick={() => changeDraft([])} className="flex items-center gap-1.5 text-xs font-semibold text-slate-600 disabled:opacity-50"><Trash2 size={14} />ล้างรายการ</button>
-          <button id="submit" disabled={!online || !draft.length || sending} onClick={() => void submit()} className={`${buttonBase} bg-blue-900 text-white hover:bg-blue-950`}><Send size={15} />{sending ? 'กำลังส่ง…' : 'ส่งออเดอร์'}</button>
+          <button id="submit" disabled={!online || !draft.length || sending || configHeld} onClick={() => void submit()} className={`${buttonBase} bg-blue-900 text-white hover:bg-blue-950`}><Send size={15} />{sending ? 'กำลังส่ง…' : 'ส่งออเดอร์'}</button>
         </div>
+        {configHeld && <p role="status" className="mt-2 text-right text-xs text-amber-800">เลือกช่องไว้ได้ แล้วส่งออเดอร์เมื่อสถานีกลับมารับงาน</p>}
       </section>
 
       <div className="grid min-w-0 gap-4 md:grid-cols-2 xl:grid-cols-1">

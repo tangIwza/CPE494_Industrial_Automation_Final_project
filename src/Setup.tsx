@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { CheckCircle2, Cloud, Copy, Crosshair, Lock, MapPin, Navigation, Save, Sliders, Square, Zap } from 'lucide-react';
+import { CheckCircle2, Cloud, Copy, Crosshair, Lock, MapPin, Navigation, Pause, Play, Save, Sliders, Square, Zap } from 'lucide-react';
 import type { Pose, StationConfig, StationState } from './types';
+import { gemSlots } from './gemSlots';
 
 type Props = {
   state: StationState;
@@ -9,19 +10,21 @@ type Props = {
   onSave: (config: StationConfig) => Promise<void>;
   onMove: (point: string) => Promise<void>;
   onStop: () => Promise<void>;
+  onConfigMode: (action: 'pause' | 'resume') => Promise<void>;
 };
 
 const axes = ['X', 'Y', 'Z', 'R'] as const;
+const pickupRoles = Object.fromEntries(gemSlots.flatMap((slot, slotIndex) =>
+  slot.points.map((point, index) => [
+    point, `หยิบช่อง ${slotIndex + 1} · ${slot.name}${slot.points.length > 1 ? ' · จุดที่ ' + (index + 1) : ''}`,
+  ])
+));
+const originalPickupPoints = ['P1', 'P2', 'P3', 'P5', 'P6', 'P7', 'P8', 'P9', 'P10'];
 const points = [
-  ['P1', 'P1', 'หยิบช่อง 1 · จุดแรก'],
-  ['P2', 'P2', 'หยิบช่อง 1 · จุดที่สอง'],
-  ['P3', 'P3', 'หยิบช่อง 2 · จุดแรก'],
-  ['P4', 'P5', 'หยิบช่อง 2 · จุดที่สอง'],
-  ['P5', 'P6', 'หยิบช่อง 3 · จุดแรก'],
-  ['P6', 'P7', 'หยิบช่อง 3 · จุดที่สอง'],
-  ['P7', 'P8', 'หยิบช่อง 4'],
-  ['P8', 'P9', 'หยิบช่อง 5'],
-  ['P9', 'P10', 'หยิบช่อง 6'],
+  ...originalPickupPoints.map((source, index) => {
+    const point = `P${index + 1}`;
+    return [point, source, pickupRoles[point]] as const;
+  }),
   ['P10', 'P11', 'วางชิ้นงานและเปิด DO10'],
   ['P11', 'P12', 'ผ่านขาไปและขากลับจาก P12'],
   ['P12', 'P13', 'ค้าง 1 วินาทีแล้วกลับ P11'],
@@ -109,7 +112,7 @@ function useLivePose(enabled: boolean, mode: StationState['mode']) {
   return { currentPose: enabled && reading?.mode === mode && performance.now() < reading.expires ? reading : null, frameMismatch };
 }
 
-export default function Setup({ state, online, visible, onSave, onMove, onStop }: Props) {
+export default function Setup({ state, online, visible, onSave, onMove, onStop, onConfigMode }: Props) {
   // Keep individual edits while allowing untouched fields to follow server updates.
   const [edits, setEdits] = useState<Record<string, string>>({});
   const [editingPoints, setEditingPoints] = useState(false);
@@ -118,11 +121,18 @@ export default function Setup({ state, online, visible, onSave, onMove, onStop }
   const [sendingPoint, setSendingPoint] = useState<string | null>(null);
   const [stopping, setStopping] = useState(false);
   const [moveError, setMoveError] = useState('');
+  const [changingMode, setChangingMode] = useState(false);
+  const [modeError, setModeError] = useState('');
   const { currentPose, frameMismatch } = useLivePose(visible && online, state.mode);
   const pendingPoints = Object.keys(edits).some(key => key.startsWith('P'));
   const dirty = (editingPoints && pendingPoints) || edits.conveyor !== undefined || edits.firebase !== undefined;
-  const canEdit = online && !state.active && ['stopped', 'fault'].includes(state.phase);
-  const disabled = !canEdit || saving || sendingPoint !== null || stopping;
+  const unsaved = dirty || pendingPoints;
+  const automatic = state.mode === 'hardware' && state.automatic_orders;
+  const held = state.config_pause === 'paused';
+  const pending = state.config_pause === 'pending';
+  const stationary = !state.active && ['stopped', 'fault'].includes(state.phase);
+  const canEdit = online && stationary && (!automatic || held);
+  const disabled = !canEdit || saving || changingMode || sendingPoint !== null || stopping;
   const config = state.config;
   const supportedPoints = points.filter(([name]) => name in config.points);
   const hasBowCycle = 'P16' in config.points;
@@ -131,6 +141,20 @@ export default function Setup({ state, online, visible, onSave, onMove, onStop }
   const activePoint = state.manual_point;
   const result = state.manual_result;
   const motionError = moveError || (result?.status === 'failed' ? state.error || 'เคลื่อนที่ไป ' + result.point + ' ไม่สำเร็จ' : '');
+
+  async function changeConfigMode(action: 'pause' | 'resume') {
+    if (action === 'resume' && unsaved) return;
+    setChangingMode(true);
+    setModeError('');
+    try {
+      await onConfigMode(action);
+      if (action === 'resume') setEditingPoints(false);
+    } catch (error) {
+      setModeError(error instanceof Error ? error.message : 'เปลี่ยนโหมดสถานีไม่สำเร็จ');
+    } finally {
+      setChangingMode(false);
+    }
+  }
 
   function hasPendingPose(point: string) {
     const sources = point === 'P17' ? ['P11', 'P16'] : [point];
@@ -269,8 +293,36 @@ export default function Setup({ state, online, visible, onSave, onMove, onStop }
           <h2 id="station-config-title" className="flex items-center gap-2 text-base font-bold text-slate-800 dark:text-white">
             <Sliders size={18} className="text-blue-600" aria-hidden="true" /> การตั้งค่าสถานี
           </h2>
-          {!canEdit && <span className="flex items-center gap-1 text-xs font-medium text-slate-500"><Lock size={14} aria-hidden="true" /> {online ? 'หยุดระบบเพื่อแก้ไข' : 'ขาดการเชื่อมต่อ'}</span>}
+          {!canEdit && <span className="flex items-center gap-1 text-xs font-medium text-slate-500"><Lock size={14} aria-hidden="true" /> {online ? 'ล็อกการแก้ไข' : 'ขาดการเชื่อมต่อ'}</span>}
         </div>
+        {automatic && <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 px-4 py-3.5 dark:border-slate-700 sm:px-5">
+          <div role="status" className="text-sm text-slate-700 dark:text-slate-200">
+            {pending ? (state.active ? `รอออเดอร์ ${state.active.order_id} จบก่อนพักเพื่อตั้งค่า` : 'กำลังพักแขนกลเพื่อตั้งค่า…')
+              : held ? (activePoint ? `กำลังเคลื่อนไป ${activePoint} ในโหมดตั้งค่า` : 'พักรับออเดอร์และคำสั่ง Maintenance แล้ว')
+              : stationary ? 'สถานีหยุดอยู่ เลือกพักเพื่อตั้งค่าหรือกลับไปรับออเดอร์'
+              : 'พักสถานีเพื่อแก้ไขพิกัดและการตั้งค่า'}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {!held && <button id="config-pause" type="button" onClick={() => void changeConfigMode('pause')}
+              disabled={!online || changingMode || pending || saving}
+              className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-amber-100 px-3 py-2 text-sm font-bold text-amber-900 hover:bg-amber-200 disabled:opacity-50">
+              <Pause size={16} aria-hidden="true" />{pending ? 'รอพักสถานี' : 'พักแขนกลเพื่อตั้งค่า'}
+            </button>}
+            {stationary && !pending && <button id="config-resume" type="button" onClick={() => void changeConfigMode('resume')}
+              disabled={!online || changingMode || saving || sendingPoint !== null || stopping || unsaved}
+              className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-blue-900 px-3 py-2 text-sm font-bold text-white hover:bg-blue-950 disabled:opacity-50">
+              <Play size={16} aria-hidden="true" />กลับไปรับออเดอร์
+            </button>}
+          </div>
+          {stationary && unsaved && <div className="flex w-full flex-wrap items-center gap-2 text-xs">
+            <span className="text-amber-800">บันทึกหรือยกเลิกค่าที่แก้ไขก่อนกลับไปรับออเดอร์</span>
+            <button type="button" disabled={saving || changingMode} onClick={() => { setEdits({}); setMessage(null); }}
+              className="rounded px-2 py-1 font-semibold text-blue-900 underline hover:bg-blue-50 disabled:opacity-50">
+              ยกเลิกการแก้ไข
+            </button>
+          </div>}
+          {modeError && <p role="alert" className="w-full text-sm font-semibold text-red-700">{modeError}</p>}
+        </div>}
         <div className="grid gap-4 p-4 sm:p-5 lg:grid-cols-2">
           <div className="flex min-w-0 items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800">
             <Zap className="shrink-0 text-amber-600" size={20} aria-hidden="true" />

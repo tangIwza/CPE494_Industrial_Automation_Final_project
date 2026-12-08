@@ -4,7 +4,7 @@ export type Axes = Record<typeof AXES[number], number>;
 export type PositionXYZ = Pick<Axes, 'x' | 'y' | 'z'>;
 export type HandWorkspace = Readonly<Record<keyof PositionXYZ, readonly [number, number]>>;
 const XYZ = ['x', 'y', 'z'] as const;
-export const HAND_WORKSPACE = { x: [-100, 350], y: [-350, 350], z: [-60, 200] } as const;
+export const HAND_WORKSPACE = { x: [-100, 370], y: [-350, 350], z: [-70, 200] } as const;
 export const QUEST_HAND_XYZ_SPEED = 80;
 export function insideHandWorkspace(pose: PositionXYZ, workspace: HandWorkspace = HAND_WORKSPACE) {
   return XYZ.every(axis => pose[axis] >= workspace[axis][0] && pose[axis] <= workspace[axis][1]);
@@ -19,7 +19,7 @@ export function jogProfile({ x, y, z, r }: Axes) {
 }
 
 export interface QuestCommand {
-  seq: number;
+  seq: number | null;
   timestamp_ms: number;
   mode: 'jog' | 'hand';
   clutch: boolean;
@@ -30,6 +30,8 @@ export interface QuestCommand {
   jog: Axes;
   hand_mm: Axes & { calibrated: boolean };
 }
+
+export type LocalQuestCommand = QuestCommand & { seq: number };
 
 // Hand displacement from its grip anchor in the simulated workspace. R uses degrees.
 export const QUEST_LIMITS: Readonly<Axes> = { x: 200, y: 200, z: 150, r: 180 };
@@ -117,12 +119,14 @@ export function acceptQuestCommand(
 ): boolean {
   stepQuestSimulation(sim, nowMs);
   if (!Number.isFinite(ageMs) || ageMs < -FUTURE_TOLERANCE_MS || ageMs >= FRESH_MS) return false;
-  if (command.timestamp_ms < sim.timestampMs) return false;
-  const rawHand = inputFormat === 'quest_sticks' && command.mode === 'hand' && questY === true;
-  if (sim.seq !== null && command.seq <= sim.seq) {
-    // A restarted raw Hand stream captures a new baseline with no accessory output.
-    if (sim.command || (command.clutch && !rawHand) || command.timestamp_ms === sim.timestampMs) return false;
+  const raw = inputFormat === 'quest_sticks';
+  if (command.timestamp_ms < sim.timestampMs || (raw && command.timestamp_ms === sim.timestampMs)) return false;
+  if (!raw) {
+    if (command.seq === null) return false;
+    if (sim.seq !== null && command.seq <= sim.seq &&
+        (sim.command || command.clutch || command.timestamp_ms === sim.timestampMs)) return false;
   }
+  const rawHand = raw && command.mode === 'hand' && questY === true;
 
   const previous = sim.command;
   const heldJogVacuum = sim.inputFormat === 'quest_sticks' && previous?.mode === 'jog' && previous.suction && sim.suction;

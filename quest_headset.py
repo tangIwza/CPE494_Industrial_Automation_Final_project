@@ -1,11 +1,6 @@
 """Apply the left Quest controller's maintained Y switch to the station's control mode."""
 
-from time import monotonic
-
-if __package__:
-    from .maintenance_robot import LEASE
-else:
-    from maintenance_robot import LEASE
+from time import monotonic, time_ns
 
 
 def quest_stop_observation(sample):
@@ -18,27 +13,25 @@ def quest_stop_observation(sample):
 
 
 class QuestModeSwitch:
-    """Use advancing raw frames from a live sender; a local stop requires a fresh OFF."""
+    """Apply each fresh Quest capture once. Firebase may repeat or reset its counter."""
 
     def __init__(self):
-        self.last_frame = None
-        self.received_at = None
+        self.last_capture_ms = -1
         self.require_off = False
 
-    def update(self, sample, now):
-        if (sample.get("status") != "ready" or sample.get("input_format") != "quest_sticks"
-                or type(sample.get("quest_y")) is not bool or sample["control"]["estop"]):
-            self.last_frame = None
+    def local_stop(self):
+        self.require_off = True
+        self.last_capture_ms = max(self.last_capture_ms, time_ns() // 1_000_000)
+
+    def update(self, sample):
+        if sample.get("input_format") != "quest_sticks" or sample.get("status") not in ("ready", "untracked"):
             return None
-        control = sample["control"]
-        frame = (control["seq"], control["timestamp_ms"])
-        if frame == self.last_frame:
+        # The station has already checked the capture against its physical freshness window.
+        stamp = sample["timestamp_ms"] if sample["status"] == "untracked" else sample["control"]["timestamp_ms"]
+        if stamp <= self.last_capture_ms:
             return None
-        previous = self.last_frame
-        previous_time = self.received_at
-        self.last_frame, self.received_at = frame, now
-        if (previous is None or frame[0] <= previous[0] or frame[1] <= previous[1]
-                or frame[1] - previous[1] >= LEASE * 1000 or now - previous_time >= LEASE):
+        self.last_capture_ms = stamp
+        if sample["status"] == "untracked" or sample["control"]["estop"] or type(sample.get("quest_y")) is not bool:
             return None
         if not sample["quest_y"]:
             self.require_off = False
@@ -54,13 +47,12 @@ def run_quest_supervisor(station, stop_event):
         owner = station.quest_session_id()
         current_epoch = station.quest_stop_epoch()
         if epoch != current_epoch:
-            switch.require_off = True
-            switch.last_frame = None
+            switch.local_stop()
             epoch = current_epoch
         try:
             sample = station.quest_sample()
             now = monotonic()
-            requested = switch.update(sample, now)
+            requested = switch.update(sample)
             if stop_event.is_set() or station.quest_stop_epoch() != epoch:
                 continue
             stop_observation = quest_stop_observation(sample)
@@ -73,7 +65,8 @@ def run_quest_supervisor(station, stop_event):
                     # A held ON can take over after the current paid order finishes.
                     # arm_quest also checks the live order immediately before granting.
                     next_arm = now + 1.0
-                    station.arm_quest(valid_until=now + 2.5, expected_epoch=epoch)
+                    station.arm_quest(valid_until=now + 2.5, expected_epoch=epoch,
+                                      requested_capture_ms=switch.last_capture_ms)
                     next_order_check = 0.0
             elif requested is False:
                 station.release_quest(owner, resume_orders=True)

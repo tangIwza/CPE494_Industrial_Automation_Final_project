@@ -97,9 +97,10 @@ export default function App() {
             onCommand={action => mutate(action, {})} onSubmitOrder={(slots, orderId) => mutate('orders', { order_id: orderId, slots })} /></div>
           <div hidden={page.id !== 'setup'}><Setup state={state} online={online} visible={page.id === 'setup'}
             onMove={point => mutate('move', { point })} onStop={() => mutate('stop', {})}
+            onConfigMode={action => mutate('config/' + action, {})}
             onSave={(config: StationConfig) => mutate('config', config, 'PUT')} /></div>
         </>}
-        {maintenance && <Maintenance hardware={hardware} stationPhase={state?.phase ?? 'stopped'} online={online} />}
+        {maintenance && <Maintenance station={state} online={online} />}
         {twin && <Suspense fallback={<div role="status" className="panel p-5 text-sm text-slate-600">กำลังโหลด Digital twin…</div>}>
           <DigitalTwin state={state} online={online} />
         </Suspense>}

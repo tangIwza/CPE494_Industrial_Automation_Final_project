@@ -47,3 +47,25 @@ test('all nine stock nodes stay on one rigid tray registered to measured pick po
   assert.ok(p1.getWorldPosition(new Vector3()).distanceTo(originalP1) < 1e-8);
   assert.equal(rig.belt.centerZ, 0.150);
 });
+
+test('pickup points use the taught gemstone colours and round or square profiles', async () => {
+  const { rig } = await station();
+  const sapphire = '1565df', ruby = 'ec3c50', emerald = '0eae6b';
+  for (const [point, colour, round] of [
+    ['P1', sapphire, true], ['P2', sapphire, true], ['P3', ruby, true],
+    ['P4', emerald, true], ['P5', emerald, true], ['P6', sapphire, false],
+    ['P7', sapphire, false], ['P8', ruby, false], ['P9', emerald, false],
+  ]) {
+    const piece = rig.pieces.get(point);
+    assert.equal(piece.material.color.getHexString(), colour, point);
+    const vertices = piece.geometry.getAttribute('position');
+    let maxRadius = 0, halfWidth = 0;
+    for (let i = 0; i < vertices.count; i++) {
+      const x = vertices.getX(i), z = vertices.getZ(i);
+      maxRadius = Math.max(maxRadius, Math.hypot(x, z));
+      halfWidth = Math.max(halfWidth, Math.abs(x), Math.abs(z));
+    }
+    // The corner of a square is sqrt(2) half-widths from its centre.
+    assert.ok(Math.abs(maxRadius / halfWidth - (round ? 1 : Math.SQRT2)) < .01, point);
+  }
+});

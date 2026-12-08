@@ -297,7 +297,7 @@ class QuestTransportE2E(unittest.TestCase):
         self.assertIn("DisableRobot()", self.controller.log("dashboard"))
         self.assertNotIn("DOExecute(9,1)", self.controller.log("dashboard"))
 
-    def test_sender_mode_switches_jog_and_hand_with_y_held_through_firebase_api_and_tcp(self):
+    def test_sender_mode_switches_jog_and_hand_with_y_held_and_repeated_seq_through_firebase_api_and_tcp(self):
         order_url = f"http://{HOST}:{self.feed.server_port}{LATEST}"
         self.override(backend, "LATEST_URL", order_url)
         http_json(order_url, "PUT", {"status": "paid"})
@@ -306,7 +306,8 @@ class QuestTransportE2E(unittest.TestCase):
         def send(pos=entry, *, mode="hand", left_trigger=None, y=True, **options):
             # The headset holds its physical mode selector throughout Hand.
             pressed = int(mode == "hand") if left_trigger is None else left_trigger
-            self.write(raw=True, hand_xyz=pos, mode=mode, left_trigger=pressed, y_button=y, **options)
+            self.write(raw=True, hand_xyz=pos, mode=mode, left_trigger=pressed, y_button=y,
+                       seq=389 if mode == "jog" else 0, **options)
 
         send(mode="jog")
         self.station.quest_worker = threading.Thread(target=run_quest_supervisor,
@@ -320,7 +321,7 @@ class QuestTransportE2E(unittest.TestCase):
         for pressed in (0., 1.):
             send(next_pos, mode="jog", left_trigger=pressed)
             command = http_json(self.api + "/control?physical=true")["control"]
-            self.assertEqual((command["seq"], command["mode"]), (self.seq, "jog"))
+            self.assertEqual((command["seq"], command["mode"]), (389, "jog"))
         ready = self.until(lambda s: s["accepted_mode"] == "hand" and s["neutral_seen"] and
                            s["hand_robot_origin"] is not None,
                            lambda: send(next_pos, left_trigger=1, trigger=1, right_stick=(1, 0)))

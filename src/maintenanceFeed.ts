@@ -8,7 +8,7 @@ export type Feed = {
   max_age_ms?: number;
   input_format?: 'quest_sticks';
   quest_y?: boolean;
-  seq?: number;
+  seq?: number | null;
   clock_lead_ms?: number;
   clock_allowance_ms?: number;
 };
@@ -29,10 +29,11 @@ export function handCoordinates(point?: PositionXYZ | null) {
     .join(' · ');
 }
 
-function isReadyCommand(value: unknown): value is QuestCommand {
+function isReadyCommand(value: unknown, raw: boolean): value is QuestCommand {
   if (typeof value !== 'object' || value === null) return false;
   const c = value as Partial<QuestCommand>;
-  return (c.mode === 'jog' || c.mode === 'hand') && Number.isSafeInteger(c.seq) && Number.isSafeInteger(c.timestamp_ms)
+  return (c.mode === 'jog' || c.mode === 'hand') && (Number.isSafeInteger(c.seq) || (raw && c.seq === null))
+    && Number.isSafeInteger(c.timestamp_ms)
     && typeof c.clutch === 'boolean' && typeof c.estop === 'boolean' && typeof c.home === 'boolean' && typeof c.suction === 'boolean'
     && Number.isFinite(c.speed_pct) && typeof c.hand_mm?.calibrated === 'boolean'
     && AXES.every(axis => Number.isFinite(c.jog?.[axis]) && Number.isFinite(c.hand_mm?.[axis]));
@@ -46,7 +47,7 @@ export function readQuestFeed(payload: unknown, now: number): Feed {
     const seq = data.seq ?? data.control?.seq;
     return { ...data, age_ms: age, seq: Number.isSafeInteger(seq) ? seq : undefined, control: null };
   }
-  if (!isReadyCommand(data.control) || data.age_ms == null || !Number.isFinite(data.age_ms) ||
+  if (!isReadyCommand(data.control, data.input_format === 'quest_sticks') || data.age_ms == null || !Number.isFinite(data.age_ms) ||
       data.age_ms < 0 || data.max_age_ms == null || !Number.isFinite(data.max_age_ms) || data.max_age_ms <= 0)
     throw new SyntaxError('Invalid Quest sample');
   const age = questSampleAge(data.age_ms, data.control.timestamp_ms, now);

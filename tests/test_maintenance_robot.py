@@ -140,7 +140,7 @@ class PhysicalMaintenanceTests(unittest.TestCase):
         self.assertEqual(session.status()["phase"], "stopped")
         self.assertTrue(self.robot.halted.is_set())
 
-    def test_headset_owner_requires_both_new_sequence_and_new_capture_for_lease(self):
+    def test_headset_owner_uses_new_capture_for_lease_even_when_sequence_repeats(self):
         with self.assertRaises(ValueError):
             maintenance.PhysicalMaintenance(self.robot, None, source="local", headset_owned=True)
         session = maintenance.PhysicalMaintenance(self.robot, None, source="firebase", headset_owned=True)
@@ -158,11 +158,27 @@ class PhysicalMaintenanceTests(unittest.TestCase):
             ticking.return_value = 100.2
             clock.return_value += 200_000_000
             session._accept(self.command(timestamp_ms=capture), raw_sticks=True, quest_y=False)
-            session._accept(self.command(seq=session.seq, timestamp_ms=capture + 200), raw_sticks=True, quest_y=False)
+            session._accept(self.command(timestamp_ms=capture - 1), raw_sticks=True, quest_y=False)
             self.assertEqual(session.operator_deadline, deadline)
             self.assertFalse(session.ending.is_set())
+            session._accept(self.command(seq=session.seq, timestamp_ms=capture + 200,
+                                         jog={**self.axes, "x": 1}), raw_sticks=True, quest_y=True)
+            self.assertGreater(session.operator_deadline, deadline)
+            self.assertEqual(session.command["jog"]["x"], 1)
+            ticking.return_value = 100.3
+            clock.return_value += 100_000_000
+            hand = {**self.axes, "calibrated": True}
+            session._accept(self.command(seq=0, timestamp_ms=capture + 300, mode="hand", hand_mm=hand),
+                            raw_sticks=True, quest_y=True)
+            self.assertEqual(session.command["mode"], "hand")
+            ticking.return_value = 100.4
+            clock.return_value += 100_000_000
+            session._accept(self.command(seq=None, timestamp_ms=capture + 400, mode="hand", hand_mm=hand),
+                            raw_sticks=True, quest_y=True)
+            self.assertEqual(session.packet_ms, capture + 400)
+            deadline = session.operator_deadline
             ticking.return_value = deadline
-            session._accept(self.command(timestamp_ms=capture + 201), raw_sticks=True, quest_y=False)
+            session._accept(self.command(timestamp_ms=capture + 400), raw_sticks=True, quest_y=True)
             self.assertTrue(session.ending.is_set())
             self.assertFalse(session.error)
             self.assertFalse(session.status()["quest_requested_exit"])
@@ -359,8 +375,8 @@ class PhysicalMaintenanceTests(unittest.TestCase):
 
     def test_firebase_hand_targets_stay_in_absolute_xyz_workspace(self):
         for origin, delta, corner in [
-            ((345, 345, 195, 10), 30, (350, 350, 200)),
-            ((-95, -345, -55, 10), -30, (-100, -350, -60)),
+            ((365, 345, 195, 10), 30, (370, 350, 200)),
+            ((-95, -345, -65, 10), -30, (-100, -350, -70)),
         ]:
             with self.subTest(origin=origin):
                 self.robot = FakeMG400()
@@ -377,7 +393,7 @@ class PhysicalMaintenanceTests(unittest.TestCase):
                 self.until(lambda: self.robot.pose()[:3] == corner)
                 for kind, target, _ in self.robot.moves:
                     self.assertEqual(kind, "MovL")
-                    for coord, low, high in zip(target, (-100, -350, -60), (350, 350, 200)):
+                    for coord, low, high in zip(target, (-100, -350, -70), (370, 350, 200)):
                         self.assertTrue(low <= coord <= high, target)
                 session.stop()
                 self.until(lambda: self.robot.closed)
@@ -446,7 +462,7 @@ class PhysicalMaintenanceTests(unittest.TestCase):
         self.assertFalse(session.ending.is_set())
 
     def test_firebase_hand_armed_outside_workspace_never_snaps_to_boundary(self):
-        self.robot.measured = (351, 70, 80, 10)
+        self.robot.measured = (371, 70, 80, 10)
         state = {"x": 0, "held": False}
         def remote():
             return {"status": "ready", "input_format": "quest_sticks", "quest_y": True,
@@ -459,7 +475,7 @@ class PhysicalMaintenanceTests(unittest.TestCase):
         previous = session.seq
         self.until(lambda: session.seq >= previous + 2)
         self.assertEqual(self.robot.moves, [])
-        self.assertEqual(self.robot.pose(), (351, 70, 80, 10))
+        self.assertEqual(self.robot.pose(), (371, 70, 80, 10))
 
     def test_headset_owner_ends_on_feed_loss_legacy_tracking_or_estop(self):
         for condition in ("stale", "empty", "clock_ahead", "unavailable", "untracked", "legacy", "estop", "missing-y"):
@@ -539,19 +555,20 @@ class PhysicalMaintenanceTests(unittest.TestCase):
             frame(11, 440, home=True, clutch=True)
             self.assertIsNone(session.command)
             frame(12, 610, suction=True)  # Past the neutral cutoff but trigger is held.
-            frame(11, 625)               # Sequence went backwards.
-            frame(12, 635)               # Duplicate sequence with a new timestamp.
-            frame(13, 610)               # New sequence with an old timestamp.
+            frame(11, 625, suction=True)  # Reset counter, still holding trigger.
+            frame(11, 635, suction=True)  # Fresh capture, still no neutral.
+            frame(13, 635)               # Frozen timestamp cannot supply neutral.
+            frame(14, 610)               # Older capture cannot supply neutral.
             self.assertEqual(session.operator_deadline, deadline)
             self.assertFalse(session.remote_home)
             self.assertFalse(session.neutral_seen)
             self.assertEqual(self.robot.outputs, [])
-            frame(14, 640)
+            frame(11, 640)               # Same counter, fresh neutral capture.
             self.assertTrue(session.neutral_seen)
             self.assertGreater(session.operator_deadline, deadline)
             with session.cv:
                 session._wait_for_feed("empty")
-            frame(15, 670, y=False, clutch=True, home=True, suction=True)
+            frame(0, 670, y=False, clutch=True, home=True, suction=True)
             self.assertTrue(session.ending.is_set())
             self.assertTrue(session.quest_requested_exit)
             self.assertFalse(session.neutral_seen)

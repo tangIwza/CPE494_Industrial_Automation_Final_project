@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { HAND_WORKSPACE, insideHandWorkspace, jogProfile, type HandWorkspace, type PositionXYZ, type QuestCommand } from './questSimulation.ts';
+import { HAND_WORKSPACE, insideHandWorkspace, jogProfile, type HandWorkspace, type LocalQuestCommand, type PositionXYZ, type QuestCommand } from './questSimulation.ts';
 import type { Pose } from './types';
 
 type Source = 'local' | 'firebase';
@@ -12,6 +12,7 @@ interface HardwareState {
   owner?: 'quest' | 'web' | null;
   quest_generation?: number | null;
   quest_message?: string | null;
+  clock_allowance_ms?: number;
   pose: Pose | null;
   home_pose: Pose | null;
   hand_robot_origin?: Pose | null;
@@ -107,7 +108,7 @@ export function useMaintenanceHardware(selected: boolean, online: boolean, sourc
   const session = useRef<{ id: string; source: Source } | null>(null);
   const inputPending = useRef(0);
   const previousClutch = useRef(false);
-  const lastLocal = useRef<QuestCommand | null>(null);
+  const lastLocal = useRef<LocalQuestCommand | null>(null);
   const checkStopResult = useRef<'fault' | 'result' | null>(null);
 
   const disarm = useCallback((reason = '', cause: StopCause | null = 'operator') => {
@@ -134,7 +135,7 @@ export function useMaintenanceHardware(selected: boolean, online: boolean, sourc
     }
   }, []);
 
-  const write = useCallback((control: QuestCommand, urgent: boolean) => {
+  const write = useCallback((control: LocalQuestCommand, urgent: boolean) => {
     const owner = session.current;
     if (!owner || (!urgent && inputPending.current > 0)) return false;
     ++inputPending.current;
@@ -146,7 +147,7 @@ export function useMaintenanceHardware(selected: boolean, online: boolean, sourc
       .finally(() => { if (session.current === owner) --inputPending.current; });
     return true;
   }, [disarm]);
-  const input = useCallback((control: QuestCommand) => {
+  const input = useCallback((control: LocalQuestCommand) => {
     if (session.current?.source !== 'local') return;
     // A centered stick must get past an in-flight movement request. Later steering
     // waits for both responses, then the heartbeat sends the current direction.

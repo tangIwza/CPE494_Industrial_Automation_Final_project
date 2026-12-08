@@ -168,7 +168,7 @@ class StationTests(unittest.TestCase):
         self.assertEqual([event for event in self.trace if event != conveyor_off
                           and not (event[0] == "wait" and event[1] > 1)], expected)
         self.assertEqual(self.trace.count(("MovJ", tuple(pose("P14")))), 6)
-        self.assertEqual(state["next_points"], {1: "P1", 2: "P3", 3: "P5", 4: "P7", 5: "P8", 6: "P9"})
+        self.assertEqual(state["next_points"], {1: "P1", 2: "P4", 3: "P3", 4: "P6", 5: "P8", 6: "P9"})
         self.assertEqual(state["history"][0]["status"], "completed")
         self.assertEqual(state["history"][0]["point"], "P13")
         self.assertEqual(state["outputs"], {9: False, 10: False, 6: False})
@@ -331,8 +331,8 @@ class StationTests(unittest.TestCase):
         self.submit("FIRST", [1, 2, 3, 4, 5, 6])
         self.station.start()
         state = self.wait_state(lambda s: s["history"])
-        self.assertEqual(state["next_points"], {1: "P2", 2: "P4", 3: "P6", 4: "P7", 5: "P8", 6: "P9"})
-        self.assert_transfer_route(("P1", "P3", "P5", "P7", "P8", "P9"))
+        self.assertEqual(state["next_points"], {1: "P2", 2: "P5", 3: "P3", 4: "P7", 5: "P8", 6: "P9"})
+        self.assert_transfer_route(("P1", "P4", "P3", "P6", "P8", "P9"))
         self.restart()
         with self.assertRaises(StateConflict):
             self.submit("FIRST", [1])
@@ -340,8 +340,23 @@ class StationTests(unittest.TestCase):
         self.submit("NEXT", [3, 2, 1, 4, 5, 6])
         self.station.start()
         state = self.wait_state(lambda s: len(s["history"]) == 2)
-        self.assert_transfer_route(("P6", "P4", "P2", "P7", "P8", "P9"))
-        self.assertEqual(state["next_points"], {1: "P1", 2: "P3", 3: "P5", 4: "P7", 5: "P8", 6: "P9"})
+        self.assert_transfer_route(("P3", "P5", "P2", "P7", "P8", "P9"))
+        self.assertEqual(state["next_points"], {1: "P1", 2: "P4", 3: "P3", 4: "P6", 5: "P8", 6: "P9"})
+
+    def test_old_slot_cursors_migrate_once_without_changing_queue_or_teaching(self):
+        self.submit("NEW-TRAY", [2, 2, 3, 3, 4, 4])
+        before = self.station.state()
+        with self.station.store.db as db:
+            db.execute("PRAGMA user_version=10")
+            db.execute("UPDATE cursors SET position=1 WHERE slot IN (1, 2, 3)")
+        self.restart()
+        after = self.station.state()
+        self.assertEqual(after["queue"], before["queue"])
+        self.assertEqual(after["config"], before["config"])
+        self.assertEqual(after["next_points"], {1: "P2", 2: "P4", 3: "P3", 4: "P6", 5: "P8", 6: "P9"})
+        self.station.start()
+        self.wait_state(lambda state: state["history"])
+        self.assert_transfer_route(("P4", "P5", "P3", "P3", "P6", "P7"))
 
     def test_stop_during_suction_preserves_next_queued_order(self):
         entered, _release = self.hold_first_pulse()
@@ -537,12 +552,12 @@ class StationTests(unittest.TestCase):
         state = self.wait_state(lambda s: s["history"])
         self.assertEqual(state["history"][0]["status"], "completed")
         self.assertEqual([event for event in self.trace if event[0] == "MovL"], [
-            ("MovL", (161.27, 252.20, -72, -33)), ("MovL", (161.27, 252.20, -62, -33)),
             ("MovL", (201.27, 292.20, -72, -33)), ("MovL", (201.27, 292.20, -62, -33)),
+            ("MovL", (241.27, 292.20, -72, -33)), ("MovL", (241.27, 292.20, -62, -33)),
             ("MovL", (164, 371, -80, -202)),
             ("MovL", (164, 371, -80, -202)), ("MovL", (164, 371, -70, -202)),
         ])
-        self.assert_transfer_route(("P3", "P4"), points.__getitem__)
+        self.assert_transfer_route(("P4", "P5"), points.__getitem__)
 
     def test_legacy_upgrade_fills_only_empty_pickups_and_transfer_points_once(self):
         old_points = dict.fromkeys(POINTS)
@@ -750,7 +765,7 @@ class StationTests(unittest.TestCase):
             self.assertGreater(new["seq"], old["seq"])
             self.assertEqual((new["order_id"], new["timestamp"], new["status"], new["source"], new["slots"]),
                              ("ORD-001", current["timestamp"], "completed", "firebase", [6, 1, 2, 1]))
-            self.assert_transfer_route(("P9", "P1", "P3", "P2"))
+            self.assert_transfer_route(("P9", "P1", "P4", "P2"))
             self.restart()
             self.trace.clear()
             self.station.start()

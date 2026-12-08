@@ -7,42 +7,39 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from quest_headset import QuestModeSwitch, run_quest_supervisor
 
 
-def frame(seq, y, **overrides):
+def frame(seq, y, *, stamp=None, **overrides):
     return dict(input_format="quest_sticks", status="ready", quest_y=y,
-                control=dict(seq=seq, timestamp_ms=seq * 200, estop=False), **overrides)
+                control=dict(seq=seq, timestamp_ms=seq * 200 if stamp is None else stamp, estop=False), **overrides)
 
 
 class QuestModeSwitchTests(unittest.TestCase):
     def test_fresh_high_activates_without_release_or_hold_timer(self):
         switch = QuestModeSwitch()
-        self.assertIsNone(switch.update(frame(10, True), 2))
-        self.assertIs(switch.update(frame(11, True), 2.2), True)
-        self.assertIs(switch.update(frame(12, True), 2.4), True)
-        self.assertIs(switch.update(frame(13, False), 2.6), False)
-        self.assertIs(switch.update(frame(14, True), 2.8), True)
+        self.assertIs(switch.update(frame(10, True, stamp=2000)), True)
+        self.assertIs(switch.update(frame(10, True, stamp=2200)), True)
+        self.assertIs(switch.update(frame(0, False, stamp=2400)), False)
+        self.assertIs(switch.update(frame(0, True, stamp=2600)), True)
 
     def test_cached_invalid_and_estop_frames_cannot_grant(self):
-        for kind in ("cached", "empty", "gap", "legacy", "missing_y", "estop", "backwards"):
+        for kind in ("cached", "empty", "stale", "legacy", "missing_y", "estop", "backwards"):
             with self.subTest(kind=kind):
                 switch = QuestModeSwitch()
-                switch.update(frame(20, False), 4)
+                switch.update(frame(20, False))
                 sample = frame(21, True)
-                now = 4.2
                 if kind == "cached":
-                    sample = frame(20, False)
-                elif kind == "gap":
-                    now = 5.1
+                    sample = frame(100, True, stamp=4000)
                 elif kind == "backwards":
                     sample = frame(19, True)
-                elif kind == "empty":
-                    sample["status"] = "empty"
+                elif kind in ("empty", "stale"):
+                    sample["status"] = kind
                 elif kind == "legacy":
                     sample["input_format"] = "legacy"
                 elif kind == "missing_y":
                     sample.pop("quest_y")
                 else:
                     sample["control"]["estop"] = True
-                self.assertIsNone(switch.update(sample, now))
+                self.assertIsNone(switch.update(sample))
+                self.assertIsNone(switch.update(frame(101, True, stamp=4000)))
 
     def test_true_waits_through_paid_until_finish_and_false_restores_order_mode(self):
         station = Mock()
@@ -82,11 +79,13 @@ class QuestModeSwitchTests(unittest.TestCase):
 
     def test_operator_stop_with_y_still_on_requires_off_then_on(self):
         switch = QuestModeSwitch()
-        switch.require_off = True
-        for seq in range(10):
-            self.assertIsNone(switch.update(frame(seq, True), seq * .2))
-        self.assertIs(switch.update(frame(10, False), 2), False)
-        self.assertIs(switch.update(frame(11, True), 2.2), True)
+        switch.update(frame(100, True, stamp=1230))
+        with patch("quest_headset.time_ns", return_value=1240 * 1_000_000):
+            switch.local_stop()
+        self.assertIsNone(switch.update(frame(103, False, stamp=1239)))
+        self.assertIsNone(switch.update(frame(0, True, stamp=1241)))
+        self.assertIs(switch.update(frame(0, False, stamp=1242)), False)
+        self.assertIs(switch.update(frame(0, True, stamp=1243)), True)
 
     def test_order_status_change_with_unhealthy_controls_never_restarts_orders(self):
         for status, sample, resume in (("paid", frame(1, True), True), ("pending", frame(1, True), False),
